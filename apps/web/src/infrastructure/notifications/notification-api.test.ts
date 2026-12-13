@@ -12,6 +12,45 @@ const credentials = {
 };
 
 describe("NotificationApi", () => {
+  it.each(["upsert", "cancel"] as const)("aborts an unresponsive reminder %s transport after 15 seconds", async operation => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      const fetcher = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        signal = init?.signal ?? undefined;
+        signal?.addEventListener("abort", () => reject(signal!.reason), { once: true });
+      }));
+      const api = new NotificationApi("https://api.example.test", fetcher);
+      const item = { id: "outbox", operation: operation === "upsert" ? "upsert" as const : "cancel" as const, reminderId: "22222222-2222-4222-8222-222222222222", scheduledAt: "2026-12-13T03:00:00.000Z", notificationType: "task_review" as const, taskRevision: 1, attemptCount: 0, nextAttemptAt: "2026-12-13T03:00:00.000Z", createdAt: "2026-12-13T03:00:00.000Z" };
+      const result = api[operation](item, credentials).then(() => undefined, error => error);
+      expect(signal).toBeDefined();
+      await vi.advanceTimersByTimeAsync(14_999); expect(signal!.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1); expect(signal!.aborted).toBe(true);
+      expect(await result).toMatchObject({ name: "TimeoutError" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps the reminder deadline active until the response body finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        signal = init?.signal ?? undefined;
+        return { ok: true, status: 201, json: () => new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(signal!.reason), { once: true });
+        }) } as Response;
+      });
+      const api = new NotificationApi("https://api.example.test", fetcher);
+      const result = api.upsert({ id: "outbox", operation: "upsert", reminderId: "22222222-2222-4222-8222-222222222222", scheduledAt: "2026-12-13T03:00:00.000Z", notificationType: "task_review", taskRevision: 1, attemptCount: 0, nextAttemptAt: "2026-12-13T03:00:00.000Z", createdAt: "2026-12-13T03:00:00.000Z" }, credentials).then(() => undefined, error => error);
+      expect(signal).toBeDefined();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(signal!.aborted).toBe(true);
+      expect(await result).toMatchObject({ name: "TimeoutError" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("sends an upsert made only from an outbox item and device credentials", async () => {
     const fetcher = vi.fn().mockResolvedValue(
       jsonResponse(201, {
@@ -174,6 +213,8 @@ describe("NotificationApi", () => {
 
     await api.register(subscription);
     await api.updateSubscription(subscription, credentials, "update-1");
+
+    expect(fetcher.mock.calls.every(([, init]) => (init as RequestInit).signal === undefined)).toBe(true);
 
     expect(
       fetcher.mock.calls.map(([url, init]) => [

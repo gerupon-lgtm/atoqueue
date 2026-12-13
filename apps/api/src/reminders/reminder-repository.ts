@@ -37,11 +37,12 @@ export interface ReminderRepository {
   upsert(input: Omit<ReminderRecord, "status" | "attemptCount" | "claimedAt" | "sentAt" | "lastErrorCode" | "createdAt" | "updatedAt"> & { now: string }): Promise<UpsertResult>;
   cancel(deviceId: string, reminderId: string, now: string): Promise<"cancelled" | "missing">;
   claimDue(now: string, limit: number, dueBefore?: string): Promise<DueReminder[]>;
+  findCurrentClaim(expected: DueReminder): Promise<DueReminder | undefined>;
   markSent(reminderId: string, claimedAt: string, now: string): Promise<void>;
   rescheduleAfterSend(reminderId: string, claimedAt: string, nextScheduledAt: string, now: string): Promise<void>;
   retry(reminderId: string, claimedAt: string, scheduledAt: string, attemptCount: number, now: string, errorCode: string): Promise<void>;
   fail(reminderId: string, claimedAt: string, attemptCount: number, now: string, errorCode: string): Promise<void>;
-  disableDeviceAndFailPending(deviceId: string, reminderId: string, claimedAt: string, now: string, errorCode: string): Promise<void>;
+  disableDeviceAndFailPending(deviceId: string, reminderId: string, claimedAt: string, now: string, errorCode: string, expectedSubscription?: PushSubscriptionRecord, expectedIdempotencyKey?: string): Promise<boolean>;
   recoverStaleClaims(before: string, now: string): Promise<void>;
 }
 
@@ -98,6 +99,15 @@ export class InMemoryReminderRepository implements ReminderRepository {
     return claimed;
   }
 
+  async findCurrentClaim(expected: DueReminder): Promise<DueReminder | undefined> {
+    const job = this.jobs.get(expected.id);
+    const device = job && this.devices.get(job.deviceId);
+    if (!job || !device || device.status !== "active" || !matchesClaim(job, expected)
+      || (device.appId ?? "atoqueue") !== (expected.appId ?? "atoqueue")
+      || (device.protocolVersion ?? 1) !== (expected.protocolVersion ?? 1)) return undefined;
+    return { ...job, appId: device.appId ?? "atoqueue", protocolVersion: device.protocolVersion ?? 1, subscription: { ...device.subscription } };
+  }
+
   async markSent(reminderId: string, claimedAt: string, now: string): Promise<void> { this.updateClaim(reminderId, claimedAt, { status: "sent", sentAt: now, claimedAt: null, updatedAt: now, lastErrorCode: null }); }
   async rescheduleAfterSend(reminderId: string, claimedAt: string, nextScheduledAt: string, now: string): Promise<void> {
     const job = this.jobs.get(reminderId);
@@ -110,11 +120,15 @@ export class InMemoryReminderRepository implements ReminderRepository {
     this.updateClaim(reminderId, claimedAt, { status: "pending", scheduledAt, repeatAnchorAt: job.repeatAnchorAt ?? job.scheduledAt, attemptCount, claimedAt: null, updatedAt: now, lastErrorCode: errorCode });
   }
   async fail(reminderId: string, claimedAt: string, attemptCount: number, now: string, errorCode: string): Promise<void> { this.updateClaim(reminderId, claimedAt, { status: "failed", attemptCount, claimedAt: null, updatedAt: now, lastErrorCode: errorCode }); }
-  async disableDeviceAndFailPending(deviceId: string, reminderId: string, claimedAt: string, now: string, errorCode: string): Promise<void> {
+  async disableDeviceAndFailPending(deviceId: string, reminderId: string, claimedAt: string, now: string, errorCode: string, expectedSubscription?: PushSubscriptionRecord, expectedIdempotencyKey?: string): Promise<boolean> {
     const claimed = this.jobs.get(reminderId);
-    if (!claimed || claimed.deviceId !== deviceId || claimed.status !== "claimed" || claimed.claimedAt !== claimedAt) return;
-    const device = this.devices.get(deviceId); if (device) this.devices.set(deviceId, { ...device, status: "disabled" });
+    if (!claimed || claimed.deviceId !== deviceId || claimed.status !== "claimed" || claimed.claimedAt !== claimedAt
+      || (expectedIdempotencyKey !== undefined && claimed.idempotencyKey !== expectedIdempotencyKey)) return false;
+    const device = this.devices.get(deviceId);
+    if (!device || device.status !== "active" || (expectedSubscription && !sameSubscription(device.subscription, expectedSubscription))) return false;
+    this.devices.set(deviceId, { ...device, status: "disabled" });
     for (const job of this.jobs.values()) if (job.deviceId === deviceId && (job.status === "pending" || job.status === "claimed")) this.update(job.id, { status: "failed", claimedAt: null, updatedAt: now, lastErrorCode: errorCode });
+    return true;
   }
   async recoverStaleClaims(before: string, now: string): Promise<void> { for (const job of this.jobs.values()) if (this.devices.get(job.deviceId)?.status === "active" && job.status === "claimed" && job.claimedAt && job.claimedAt < before) this.update(job.id, { status: "pending", claimedAt: null, updatedAt: now }); }
   private update(id: string, patch: Partial<ReminderRecord>): void { const job = this.jobs.get(id); if (job) this.jobs.set(id, { ...job, ...patch }); }
@@ -185,11 +199,43 @@ export class PgReminderRepository implements ReminderRepository {
       return result.rows.map((row) => ({ ...rowToRecord(row), appId: row.app_id ?? "atoqueue", protocolVersion: row.protocol_version ?? 1, subscription: { endpoint: row.endpoint, p256dh: row.p256dh, auth: row.auth } }));
     } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
   }
+  async findCurrentClaim(expected: DueReminder): Promise<DueReminder | undefined> {
+    const result = await this.pool.query<Row & DeviceRow>(
+      `SELECT job.*, device.endpoint, device.p256dh, device.auth, device.app_id, device.protocol_version
+       FROM reminder_jobs job JOIN device_subscriptions device ON device.device_id=job.device_id
+       WHERE job.id=$1 AND job.device_id=$2 AND job.status='claimed' AND job.claimed_at=$3 AND job.idempotency_key=$4
+         AND device.status='active' AND COALESCE(device.app_id,'atoqueue')=$5 AND COALESCE(device.protocol_version,1)=$6`,
+      [expected.id, expected.deviceId, expected.claimedAt, expected.idempotencyKey, expected.appId ?? "atoqueue", expected.protocolVersion ?? 1],
+    );
+    const row = result.rows[0];
+    if (!row) return undefined;
+    const job = rowToRecord(row);
+    if (!matchesClaim(job, expected)) return undefined;
+    return { ...job, appId: row.app_id ?? "atoqueue", protocolVersion: row.protocol_version ?? 1, subscription: { endpoint: row.endpoint, p256dh: row.p256dh, auth: row.auth } };
+  }
   async markSent(id: string, claimedAt: string, now: string): Promise<void> { await this.pool.query("UPDATE reminder_jobs SET status='sent', sent_at=$1, claimed_at=NULL, last_error_code=NULL, updated_at=$1 WHERE id=$2 AND status='claimed' AND claimed_at=$3", [now, id, claimedAt]); }
   async rescheduleAfterSend(id: string, claimedAt: string, nextScheduledAt: string, now: string): Promise<void> { await this.withActiveDeviceLock(id, (client) => client.query("UPDATE reminder_jobs SET status='pending', scheduled_at=$1, repeat_anchor_at=NULL, sent_at=$2, claimed_at=NULL, last_error_code=NULL, updated_at=$2 WHERE id=$3 AND status='claimed' AND claimed_at=$4", [nextScheduledAt, now, id, claimedAt]).then(() => undefined)); }
   async retry(id: string, claimedAt: string, scheduledAt: string, attemptCount: number, now: string, errorCode: string): Promise<void> { await this.withActiveDeviceLock(id, (client) => client.query("UPDATE reminder_jobs SET status='pending', repeat_anchor_at=COALESCE(repeat_anchor_at, scheduled_at), scheduled_at=$1, attempt_count=$2, claimed_at=NULL, last_error_code=$3, updated_at=$4 WHERE id=$5 AND status='claimed' AND claimed_at=$6", [scheduledAt, attemptCount, errorCode, now, id, claimedAt]).then(() => undefined)); }
   async fail(id: string, claimedAt: string, attemptCount: number, now: string, errorCode: string): Promise<void> { await this.pool.query("UPDATE reminder_jobs SET status='failed', attempt_count=$1, claimed_at=NULL, last_error_code=$2, updated_at=$3 WHERE id=$4 AND status='claimed' AND claimed_at=$5", [attemptCount, errorCode, now, id, claimedAt]); }
-  async disableDeviceAndFailPending(deviceId: string, reminderId: string, claimedAt: string, now: string, errorCode: string): Promise<void> { const client = await this.pool.connect(); try { await client.query("BEGIN"); const device = await client.query<{ status: "active" | "disabled" }>("SELECT status FROM device_subscriptions WHERE device_id=$1 FOR UPDATE", [deviceId]); if (device.rows[0]?.status !== "active") { await client.query("COMMIT"); return; } const claimed = await client.query("UPDATE reminder_jobs SET status='failed', claimed_at=NULL, last_error_code=$1, updated_at=$2 WHERE id=$3 AND device_id=$4 AND status='claimed' AND claimed_at=$5", [errorCode, now, reminderId, deviceId, claimedAt]); if (claimed.rowCount) { await client.query("UPDATE device_subscriptions SET status='disabled', last_error_code=$1, updated_at=$2 WHERE device_id=$3", [errorCode, now, deviceId]); await client.query("UPDATE reminder_jobs SET status='failed', claimed_at=NULL, last_error_code=$1, updated_at=$2 WHERE device_id=$3 AND status IN ('pending','claimed')", [errorCode, now, deviceId]); } await client.query("COMMIT"); } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); } }
+  async disableDeviceAndFailPending(deviceId: string, reminderId: string, claimedAt: string, now: string, errorCode: string, expectedSubscription?: PushSubscriptionRecord, expectedIdempotencyKey?: string): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const device = await client.query<DeviceRow & { status: "active" | "disabled" }>("SELECT status, endpoint, p256dh, auth FROM device_subscriptions WHERE device_id=$1 FOR UPDATE", [deviceId]);
+      const current = device.rows[0];
+      if (current?.status !== "active" || (expectedSubscription && !sameSubscription(current, expectedSubscription))) {
+        await client.query("COMMIT");
+        return false;
+      }
+      const claimed = await client.query("UPDATE reminder_jobs SET status='failed', claimed_at=NULL, last_error_code=$1, updated_at=$2 WHERE id=$3 AND device_id=$4 AND status='claimed' AND claimed_at=$5 AND ($6::text IS NULL OR idempotency_key=$6)", [errorCode, now, reminderId, deviceId, claimedAt, expectedIdempotencyKey ?? null]);
+      if (claimed.rowCount) {
+        await client.query("UPDATE device_subscriptions SET status='disabled', last_error_code=$1, updated_at=$2 WHERE device_id=$3", [errorCode, now, deviceId]);
+        await client.query("UPDATE reminder_jobs SET status='failed', claimed_at=NULL, last_error_code=$1, updated_at=$2 WHERE device_id=$3 AND status IN ('pending','claimed')", [errorCode, now, deviceId]);
+      }
+      await client.query("COMMIT");
+      return Boolean(claimed.rowCount);
+    } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
+  }
   async recoverStaleClaims(before: string, now: string): Promise<void> { const client = await this.pool.connect(); try { await client.query("BEGIN"); await client.query("SELECT device.device_id FROM device_subscriptions device WHERE device.status='active' AND EXISTS (SELECT 1 FROM reminder_jobs job WHERE job.device_id=device.device_id AND job.status='claimed' AND job.claimed_at < $1) FOR UPDATE", [before]); await client.query("UPDATE reminder_jobs job SET status='pending', claimed_at=NULL, updated_at=$1 FROM device_subscriptions device WHERE job.device_id=device.device_id AND device.status='active' AND job.status='claimed' AND job.claimed_at < $2", [now, before]); await client.query("COMMIT"); } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); } }
 
   private async withActiveDeviceLock(id: string, update: (client: PoolClient) => Promise<void>): Promise<void> {
@@ -224,6 +270,16 @@ type Row = { id: string; device_id: string; scheduled_at: string; notification_t
 type DeviceRow = { endpoint: string; p256dh: string; auth: string; app_id?: string; protocol_version?: 1 | 2 };
 function rowToRecord(row: Row & { route_key?: string | null; repeat_anchor_at?: string | null }): ReminderRecord { return { ...(row.repeat_anchor_at !== undefined ? { repeatAnchorAt: row.repeat_anchor_at } : {}), ...(row.route_key ? { routeKey: row.route_key } : {}), id: row.id, deviceId: row.device_id, scheduledAt: row.scheduled_at, notificationType: row.notification_type, repeatCadence: row.repeat_cadence, status: row.status, idempotencyKey: row.idempotency_key, attemptCount: row.attempt_count, claimedAt: row.claimed_at, sentAt: row.sent_at, lastErrorCode: row.last_error_code, createdAt: row.created_at, updatedAt: row.updated_at }; }
 function normalizeRecord(record: ReminderRecord): ReminderRecord { return { ...record, repeatCadence: record.repeatCadence ?? null }; }
+function matchesClaim(current: ReminderRecord, expected: DueReminder): boolean {
+  return current.deviceId === expected.deviceId && current.status === "claimed" && current.claimedAt !== null
+    && current.claimedAt === expected.claimedAt && current.idempotencyKey === expected.idempotencyKey
+    && current.scheduledAt === expected.scheduledAt && current.notificationType === expected.notificationType
+    && current.repeatCadence === expected.repeatCadence && (current.routeKey ?? null) === (expected.routeKey ?? null)
+    && (current.repeatAnchorAt ?? null) === (expected.repeatAnchorAt ?? null);
+}
+function sameSubscription(left: PushSubscriptionRecord, right: PushSubscriptionRecord): boolean {
+  return left.endpoint === right.endpoint && left.p256dh === right.p256dh && left.auth === right.auth;
+}
 function nowIso(): string { return new Date().toISOString(); }
 function matchesRequest(row: Row & { route_key?: string | null }, input: Parameters<ReminderRepository["upsert"]>[0]): boolean { return (row.route_key ?? null) === (input.routeKey ?? null) && row.id === input.id && row.scheduled_at === input.scheduledAt && row.notification_type === input.notificationType && row.repeat_cadence === input.repeatCadence; }
 function isUniqueViolation(error: unknown): boolean { return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "23505"; }

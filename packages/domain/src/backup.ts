@@ -145,7 +145,7 @@ export async function restoreBackup(
     ),
   };
   const delivery = rebuildReminderDelivery(
-    input.current.reminderMap,
+    input.current,
     restored,
     input.now,
     input.idFactory,
@@ -428,7 +428,7 @@ function validateLocalDate(value: string, label: string): void {
 }
 
 function rebuildReminderDelivery(
-  previousMappings: AppSnapshot["reminderMap"],
+  current: AppSnapshot,
   snapshot: AppSnapshot,
   now: string,
   idFactory?: RestoreBackupInput["idFactory"],
@@ -436,8 +436,16 @@ function rebuildReminderDelivery(
   notificationOutbox: NotificationOutboxItem[];
   reminderMap: ReminderMapEntry[];
 } {
-  const notificationOutbox: NotificationOutboxItem[] = previousMappings.map(
-    (mapping) => ({
+  // Completion already removed the local mapping. Keep outstanding DELETEs
+  // and their server-directed retry times when replacing the user's data.
+  const cancellations = new Map(
+    current.notificationOutbox
+      .filter((item) => item.operation === "cancel")
+      .map((item) => [item.reminderId, item]),
+  );
+  for (const mapping of current.reminderMap) {
+    if (cancellations.has(mapping.reminderId)) continue;
+    cancellations.set(mapping.reminderId, {
       id: idFactory?.("outbox") ?? randomId(),
       operation: "cancel",
       reminderId: mapping.reminderId,
@@ -445,8 +453,9 @@ function rebuildReminderDelivery(
       attemptCount: 0,
       nextAttemptAt: now,
       createdAt: now,
-    }),
-  );
+    });
+  }
+  const notificationOutbox = [...cancellations.values()];
   const taskDelivery = snapshot.tasks
     .filter((task) => task.status === "active")
     .reduce<{

@@ -504,6 +504,182 @@ try {
   console.log(
     "PASS actual PostgreSQL retry preserves daily/weekly/monthly occurrence time and notification group",
   );
+
+  // F-019 / NF-014: mutations commit after selection and before the fresh send read.
+  // These fixtures and the send client are synthetic; no Push endpoint is contacted.
+  for (const protocolVersion of [1, 2]) {
+    for (const change of [
+      "cancel",
+      "replace",
+      "same-time-replace",
+      "disable",
+      "other-app",
+      "other-protocol",
+      "subscription",
+      "in-flight-410",
+      "in-flight-replace-410",
+    ]) {
+      const deviceId = randomUUID(),
+        reminderId = randomUUID();
+      const replacementKey = randomUUID();
+      const appId = protocolVersion === 1 ? "atoqueue" : "sample-b";
+      const endpoint = `https://push.example/pre-send-${randomUUID()}`;
+      const replacementEndpoint = `${endpoint}-replacement`;
+      await pool.query(
+        "INSERT INTO device_subscriptions (id,device_id,endpoint,p256dh,auth,secret_hash,status,created_at,updated_at,app_id,protocol_version) VALUES ($1,$2,$3,'old-key','old-auth','synthetic-only','active',$4,$4,$5,$6)",
+        [randomUUID(), deviceId, endpoint, now, appId, protocolVersion],
+      );
+      const input = {
+        id: reminderId,
+        deviceId,
+        scheduledAt: now,
+        notificationType: protocolVersion === 1 ? "task_review" : "review_due",
+        ...(protocolVersion === 2 ? { routeKey: "review" } : {}),
+        repeatCadence: "weekly",
+        idempotencyKey: randomUUID(),
+        now,
+      };
+      const raceRepository = new PgReminderRepository(pool);
+      await raceRepository.upsert(input);
+      const claimDue = raceRepository.claimDue.bind(raceRepository);
+      raceRepository.claimDue = async (...args) => {
+        const selected = await claimDue(...args);
+        if (change === "cancel")
+          await raceRepository.cancel(deviceId, reminderId, now);
+        if (change === "replace" || change === "same-time-replace") {
+          await raceRepository.upsert({
+            ...input,
+            scheduledAt:
+              change === "replace" ? "2026-09-10T12:00:00.000Z" : now,
+            idempotencyKey: randomUUID(),
+          });
+          if (change === "same-time-replace") await claimDue(now, 100);
+        }
+        if (change === "disable")
+          await pool.query(
+            "UPDATE device_subscriptions SET status='disabled' WHERE device_id=$1",
+            [deviceId],
+          );
+        if (change === "other-app")
+          await pool.query(
+            "UPDATE device_subscriptions SET app_id='sample-a' WHERE device_id=$1",
+            [deviceId],
+          );
+        if (change === "other-protocol")
+          await pool.query(
+            "UPDATE device_subscriptions SET protocol_version=$2 WHERE device_id=$1",
+            [deviceId, protocolVersion === 1 ? 2 : 1],
+          );
+        if (change === "subscription")
+          await pool.query(
+            "UPDATE device_subscriptions SET endpoint=$2,p256dh='new-key',auth='new-auth' WHERE device_id=$1",
+            [deviceId, replacementEndpoint],
+          );
+        return selected;
+      };
+      const sends = [];
+      await new ReminderDispatcher(
+        raceRepository,
+        {
+          send: async (value) => {
+            sends.push(value);
+            if (change === "in-flight-replace-410") {
+              await raceRepository.upsert({
+                ...input,
+                idempotencyKey: replacementKey,
+              });
+              await claimDue(now, 100);
+              return { statusCode: 410 };
+            }
+            if (change === "in-flight-410") {
+              await pool.query(
+                "UPDATE device_subscriptions SET endpoint=$2,p256dh='new-key',auth='new-auth' WHERE device_id=$1",
+                [deviceId, replacementEndpoint],
+              );
+              return { statusCode: 410 };
+            }
+            return { statusCode: 201 };
+          },
+        },
+        () => new Date(now),
+        0,
+        applications,
+      ).dispatchDue();
+      if (change === "subscription") {
+        assert.equal(sends.length, 1);
+        assert.equal(sends[0].subscription.endpoint, replacementEndpoint);
+        assert.equal(sends[0].subscription.p256dh, "new-key");
+      } else if (change === "in-flight-410") {
+        assert.equal(sends.length, 1);
+        const device = (
+          await pool.query(
+            "SELECT status,endpoint FROM device_subscriptions WHERE device_id=$1",
+            [deviceId],
+          )
+        ).rows[0];
+        assert.equal(device.status, "active");
+        assert.equal(device.endpoint, replacementEndpoint);
+        const pending = (
+          await pool.query(
+            "SELECT status,scheduled_at FROM reminder_jobs WHERE id=$1",
+            [reminderId],
+          )
+        ).rows[0];
+        assert.equal(pending.status, "pending");
+        assert.equal(pending.scheduled_at, "2026-09-09T12:05:00.000Z");
+        const retried = [];
+        await new ReminderDispatcher(
+          new PgReminderRepository(pool),
+          {
+            send: async (value) => {
+              retried.push(value);
+              return { statusCode: 201 };
+            },
+          },
+          () => new Date("2026-09-09T12:05:00.000Z"),
+          0,
+          applications,
+        ).dispatchDue();
+        assert.equal(retried.length, 1);
+        assert.equal(retried[0].subscription.endpoint, replacementEndpoint);
+      } else if (change === "in-flight-replace-410") {
+        assert.equal(sends.length, 1);
+        assert.equal(
+          (
+            await pool.query(
+              "SELECT status FROM device_subscriptions WHERE device_id=$1",
+              [deviceId],
+            )
+          ).rows[0].status,
+          "active",
+        );
+        const current = (
+          await pool.query(
+            "SELECT status,idempotency_key FROM reminder_jobs WHERE id=$1",
+            [reminderId],
+          )
+        ).rows[0];
+        assert.equal(current.status, "claimed");
+        assert.equal(current.idempotency_key, replacementKey);
+      } else
+        assert.equal(
+          sends.length,
+          0,
+          `obsolete protocol-${protocolVersion} claim: ${change}`,
+        );
+      await pool.query(
+        "UPDATE device_subscriptions SET status='disabled' WHERE device_id=$1",
+        [deviceId],
+      );
+      await pool.query(
+        "UPDATE reminder_jobs SET status='cancelled' WHERE device_id=$1",
+        [deviceId],
+      );
+    }
+  }
+  console.log(
+    "PASS actual PostgreSQL v1/v2 pre-send cancellation, replacement, device/application isolation, fresh subscriptions and in-flight 410 replacement safety",
+  );
 } finally {
   await app?.close();
   await pool?.end();

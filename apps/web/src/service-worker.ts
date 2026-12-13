@@ -1,4 +1,5 @@
 import { validReminderUrl } from "./notification-link";
+import { isReminderActive } from "./infrastructure/notifications/push-targets";
 
 export const genericNotification = {
   title: "あとキュー",
@@ -27,8 +28,23 @@ interface WorkerWindow {
 export interface WorkerClients { matchAll(options?: ClientQueryOptions): Promise<WorkerWindow[]>; openWindow(url: string): Promise<unknown> | unknown; }
 
 /** Ignores malformed or private payload fields before rendering OS-visible text. */
-export async function handlePush(raw: string, showNotification: (title: string, options: WebNotificationOptions) => Promise<unknown> | unknown): Promise<void> {
+export async function handlePush(
+  raw: string,
+  showNotification: (title: string, options: WebNotificationOptions) => Promise<unknown> | unknown,
+  check = isReminderActive,
+): Promise<void> {
   const payload = parsePayload(raw);
+  if (payload && (await check(payload.reminderId).catch(() => undefined)) === false) {
+    // A user-visible push must still show something. Never replace the
+    // actionable notification of another reminder sharing this group.
+    await showNotification(genericNotification.title, {
+      body: "この通知の対象は現在ありません。",
+      tag: "atoqueue-inactive",
+      silent: true,
+      data: { inactive: true },
+    });
+    return;
+  }
   const url = payload?.url ?? "/today";
   const tag = payload?.groupId
     ? `${genericNotification.tag}-${payload.groupId}`
@@ -41,13 +57,14 @@ export async function handlePush(raw: string, showNotification: (title: string, 
   });
 }
 
-export async function handleNotificationClick(data: Partial<Pick<PushPayload, "url" | "reminderId">>, clients: WorkerClients): Promise<void> {
+export async function handleNotificationClick(data: Partial<Pick<PushPayload, "url" | "reminderId">> & { inactive?: boolean }, clients: WorkerClients): Promise<void> {
+  if (data.inactive === true) return;
   const url = validReminderUrl(data.url, data.reminderId) ? data.url : "/today";
   const existing = (await clients.matchAll({ type: "window", includeUncontrolled: true })).find((client) => sameOriginPath(client.url, url));
   if (existing) {
-    if (url.startsWith("/inbox?")) {
-      // SPA navigation preserves body drafts; focus alone would drop the reminder.
-      if (await notifyOpenInbox(existing, url, data.reminderId!)) {
+    if (url !== "/today" && existing.postMessage) {
+      // Pass the clicked ID even when the review page is already open.
+      if (await notifyOpenPage(existing, url, data.reminderId!)) {
         try {
           await existing.focus();
           return;
@@ -55,7 +72,7 @@ export async function handleNotificationClick(data: Partial<Pick<PushPayload, "u
           // The window may close after acknowledging; open the link normally.
         }
       }
-    } else {
+    } else if (!url.startsWith("/inbox?")) {
       await existing.focus();
       return;
     }
@@ -63,7 +80,7 @@ export async function handleNotificationClick(data: Partial<Pick<PushPayload, "u
   await clients.openWindow(url);
 }
 
-async function notifyOpenInbox(client: WorkerWindow, url: string, reminderId: string): Promise<boolean> {
+async function notifyOpenPage(client: WorkerWindow, url: string, reminderId: string): Promise<boolean> {
   if (!client.postMessage) return false;
   const channel = new MessageChannel();
   return new Promise(resolve => {

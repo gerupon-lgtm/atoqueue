@@ -1,1 +1,1 @@
-export const APP_VERSION = "mvp-1.36.0";
+export const APP_VERSION = "mvp-1.37.0";

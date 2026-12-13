@@ -69,6 +69,10 @@ const notificationSync = createNotificationSyncService({
   repository: applicationRepository,
   api: notificationApi,
 });
+export function startNotificationDelivery() {
+  void applicationRepository.refreshNotificationIndex();
+  return notificationSync.start(window);
+}
 const setupNotifications = () =>
   enableNotifications({
     repository: applicationRepository,
@@ -179,6 +183,7 @@ function TodayReviewRoute() {
   const location = useLocation();
   return (
     <TodayReviewPage
+      key={location.key}
       onFinished={() => navigate("/today/result")}
       preferredReminderId={
         new URLSearchParams(location.search).get("reminder") ?? undefined

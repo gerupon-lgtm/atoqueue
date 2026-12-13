@@ -133,27 +133,41 @@ export class NotificationApi {
       body?: string;
     } = {},
   ): Promise<unknown> {
-    const response = await this.fetcher(`${this.origin}${path}`, {
-      method: options.method ?? "GET",
-      headers: {
-        ...(options.body ? { "Content-Type": "application/json" } : {}),
-        ...(options.credentials
-          ? { Authorization: `Bearer ${options.credentials.deviceSecret}` }
-          : {}),
-        ...(options.idempotencyKey
-          ? { "Idempotency-Key": options.idempotencyKey }
-          : {}),
-      },
-      ...(options.body ? { body: options.body } : {}),
-    });
-    if (!response.ok)
-      throw new NotificationApiError(
-        response.status,
-        retryAfterSeconds(response),
-        await errorCode(response),
-      );
-    if (response.status === 204) return undefined;
-    return response.json();
+    const bounded = path.startsWith("/v1/reminders/")
+      && (options.method === "PUT" || options.method === "DELETE");
+    const controller = bounded ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => {
+      controller.abort(new DOMException("Notification reminder request timed out.", "TimeoutError"));
+    }, 15_000) : undefined;
+    try {
+      const response = await this.fetcher(`${this.origin}${path}`, {
+        method: options.method ?? "GET",
+        headers: {
+          ...(options.body ? { "Content-Type": "application/json" } : {}),
+          ...(options.credentials
+            ? { Authorization: `Bearer ${options.credentials.deviceSecret}` }
+            : {}),
+          ...(options.idempotencyKey
+            ? { "Idempotency-Key": options.idempotencyKey }
+            : {}),
+        },
+        ...(options.body ? { body: options.body } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!response.ok)
+        throw new NotificationApiError(
+          response.status,
+          retryAfterSeconds(response),
+          await errorCode(response),
+        );
+      if (response.status === 204) return undefined;
+      return await response.json();
+    } catch (error) {
+      if (controller?.signal.aborted) throw controller.signal.reason;
+      throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 }
 

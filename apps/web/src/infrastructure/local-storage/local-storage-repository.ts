@@ -10,6 +10,7 @@ import {
   type TempalistState,
 } from "../../../../../packages/domain/src/index";
 import { APP_VERSION } from "../../app-version";
+import { updatePushTargets } from "../notifications/push-targets";
 import type { TempalistRepository } from "../../application/tempalist-repository";
 import {
   BrowserSnapshotWriteLock,
@@ -53,6 +54,17 @@ export class LocalStorageRepository
 
   async load(): Promise<AppSnapshot> {
     return this.readCurrentSnapshot();
+  }
+
+  async refreshNotificationIndex(): Promise<void> {
+    try {
+      await this.runSnapshotWrite(() => {
+        if (this.storage.getItem(DATA_KEY) === null) return;
+        return updatePushTargets(this.readCurrentSnapshot());
+      });
+    } catch {
+      // Startup must still allow the user to recover unreadable local data.
+    }
   }
 
   private readCurrentSnapshot(): AppSnapshot {
@@ -109,7 +121,7 @@ export class LocalStorageRepository
         ? next.tempalist
         : latest.tempalist;
       const taskIds = new Set(next.tasks.map((task) => task.id));
-      this.writeValidatedSnapshot({
+      return this.writeValidatedSnapshot({
         ...next,
         tempalist: {
           ...tempalist,
@@ -124,7 +136,7 @@ export class LocalStorageRepository
   async updateSnapshot(
     update: (latest: AppSnapshot) => AppSnapshot,
   ): Promise<AppSnapshot> {
-    return this.runSnapshotWrite(() => {
+    return this.runSnapshotWrite(async () => {
       const latest = this.readCurrentSnapshot();
       const input = structuredClone(latest);
       const next = update(input);
@@ -139,7 +151,7 @@ export class LocalStorageRepository
           ),
         },
       });
-      this.writeValidatedSnapshot(committed);
+      await this.writeValidatedSnapshot(committed);
       return structuredClone(committed);
     });
   }
@@ -147,7 +159,7 @@ export class LocalStorageRepository
   async updateTempalist(
     update: (latest: AppSnapshot) => TempalistState,
   ): Promise<TempalistState> {
-    return this.runSnapshotWrite(() => {
+    return this.runSnapshotWrite(async () => {
       const latest = this.readCurrentSnapshot();
       const tempalist = validateTempalistState(update(structuredClone(latest)));
       const taskIds = new Set(latest.tasks.map((task) => task.id));
@@ -156,7 +168,7 @@ export class LocalStorageRepository
           "Tempalist marker references an unknown task.",
         );
       }
-      this.writeValidatedSnapshot({
+      await this.writeValidatedSnapshot({
         ...latest,
         tempalist,
         savedAt: this.now(),
@@ -165,20 +177,21 @@ export class LocalStorageRepository
     }, true);
   }
 
-  private writeValidatedSnapshot(next: AppSnapshot): void {
-    const serialized = JSON.stringify(migrateSnapshot(next));
-    this.storage.setItem(DATA_KEY, serialized);
+  private async writeValidatedSnapshot(next: AppSnapshot): Promise<void> {
+    const committed = migrateSnapshot(next);
+    this.storage.setItem(DATA_KEY, JSON.stringify(committed));
     this.notifyCommittedChange();
+    await updatePushTargets(committed);
   }
 
   private async runSnapshotWrite<T>(
-    operation: () => T,
+    operation: () => T | Promise<T>,
     requireLock = false,
   ): Promise<T> {
     try {
       // Legacy task saves remain available when cross-tab exclusion is unsupported.
       if (!requireLock && !this.hasInjectedLock && !globalThis.navigator?.locks)
-        return operation();
+        return await operation();
       return await this.writeLock.run(operation);
     } catch (error) {
       if (
@@ -249,6 +262,7 @@ export class LocalStorageRepository
       this.storage.removeItem(DATA_KEY);
       this.storage.removeItem(DRAFT_KEY);
       this.notifyCommittedChange();
+      return updatePushTargets(null);
     });
   }
 

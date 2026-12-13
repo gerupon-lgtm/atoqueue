@@ -60,6 +60,8 @@ export function TodayReviewPage({
   const [session, setSession] = useState<ReviewSession>();
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const [missingReminder, setMissingReminder] = useState(false);
+  const [openNormally, setOpenNormally] = useState(false);
   const reviewCalendar = calendar;
   const displayTime = useDisplayTime(now);
   const { snapshot: displaySnapshot } = useTaskSnapshot(repository, now);
@@ -70,6 +72,11 @@ export function TodayReviewPage({
       try {
         const loaded = await repository.load();
         if (!active) return;
+        const preferredTaskId = resolveReminderTaskId(loaded, preferredReminderId ?? null);
+        if (preferredReminderId && !preferredTaskId && !openNormally) {
+          setMissingReminder(true);
+          return;
+        }
         const selectedCalendar =
           reviewCalendar ?? createReviewCalendar(loaded.settings.timeZone);
         const timestamp = now();
@@ -133,10 +140,6 @@ export function TodayReviewPage({
           calendar: selectedCalendar,
           tasks: loaded.tasks,
         });
-        const preferredTaskId = resolveReminderTaskId(
-          loaded,
-          preferredReminderId ?? null,
-        );
         const prioritized = preferredTaskId
           ? {
               ...started,
@@ -175,7 +178,7 @@ export function TodayReviewPage({
     return () => {
       active = false;
     };
-  }, [createId, now, preferredReminderId, repository, reviewCalendar]);
+  }, [createId, now, preferredReminderId, repository, reviewCalendar, openNormally]);
 
   async function answer(
     answerType: ReviewAnswer,
@@ -266,6 +269,15 @@ export function TodayReviewPage({
   }
 
   if (error && !snapshot) return <p role="alert">{error}</p>;
+  if (missingReminder && !openNormally) {
+    return (
+      <section aria-labelledby="today-review-title">
+        <h1 id="today-review-title">今日の確認</h1>
+        <p role="status">この端末では通知の対象を確認できません。</p>
+        <button type="button" onClick={() => setOpenNormally(true)}>今日の確認を開く</button>
+      </section>
+    );
+  }
   if (!snapshot || !session) return <p>読み込んでいます…</p>;
 
   const selectedCalendar =

@@ -44,13 +44,19 @@ export class ReminderDispatcher {
   }
 
   private async send(
-    job: Awaited<ReturnType<ReminderRepository["claimDue"]>>[number],
+    selected: Awaited<ReturnType<ReminderRepository["claimDue"]>>[number],
     now: Date,
   ): Promise<void> {
+    let job = selected;
     const claimedAt = job.claimedAt;
     if (!claimedAt) return;
-    const occurrenceAt = job.repeatAnchorAt ?? job.scheduledAt;
     try {
+      // Selection releases its database locks before delivery. Re-read the claim
+      // so committed cancellation/replacement wins, using the current subscription.
+      const current = await this.repository.findCurrentClaim(selected);
+      if (!current) return;
+      job = current;
+      const occurrenceAt = job.repeatAnchorAt ?? job.scheduledAt;
       const appId = job.appId ?? "atoqueue";
       const protocol = job.protocolVersion ?? 1;
       const application = this.applications?.get(appId);
@@ -110,13 +116,23 @@ export class ReminderDispatcher {
         return;
       }
       if (result.statusCode === 404 || result.statusCode === 410) {
-        await this.repository.disableDeviceAndFailPending(
+        const disabled = await this.repository.disableDeviceAndFailPending(
           job.deviceId,
           job.id,
           claimedAt,
           now.toISOString(),
           `push_${result.statusCode}`,
+          job.subscription,
+          job.idempotencyKey,
         );
+        if (!disabled) {
+          // An expired old endpoint must not disable a subscription replaced
+          // while its send was in flight. Retry only the still-current claim.
+          if (!(await this.repository.findCurrentClaim(job))) return;
+          await this.handleTemporary(job.id, claimedAt, job.attemptCount, now, `push_${result.statusCode}`);
+          this.recordOutcome(job, job.attemptCount >= 3 ? "failed" : "retry", `push_${result.statusCode}`, job.attemptCount + 1);
+          return;
+        }
         this.recordOutcome(
           job,
           "expired",

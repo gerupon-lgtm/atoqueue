@@ -7,6 +7,93 @@ const now = "2026-08-04T08:00:00.000Z";
 const credentials = { deviceId: "11111111-1111-4111-8111-111111111111", deviceSecret: "secret" };
 
 describe("flushOutbox", () => {
+  it("does not replay a deferred older registration after a newer schedule succeeds", async () => {
+    const snapshot = snapshotWithOutbox();
+    const previous = snapshot.notificationOutbox[0]!;
+    previous.nextAttemptAt = "2026-08-04T08:02:00.000Z";
+    snapshot.notificationOutbox.push({ ...previous, id: "replacement", nextAttemptAt: now, scheduledAt: "2026-08-04T10:00:00.000Z" });
+    const repository = memory(snapshot);
+    const sent: string[] = [];
+    for (const timestamp of [now, previous.nextAttemptAt]) {
+      await flushOutbox({ repository, now: () => timestamp, api: { upsert: async item => { sent.push(item.id); }, cancel: async () => {} } });
+    }
+    expect(sent).toEqual(["replacement"]);
+  });
+
+  it("keeps a weekly repeat when renewing a conflicting overdue reservation", async () => {
+    const snapshot = snapshotWithOutbox();
+    snapshot.reminderMap[0]!.kind = "overdue_repeat";
+    snapshot.notificationOutbox[0]!.repeatCadence = "weekly";
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: {
+      upsert: async () => { throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT"); },
+      cancel: async () => {},
+    } });
+    expect((await repository.load()).notificationOutbox[0]?.repeatCadence).toBe("weekly");
+  });
+  it("discards an older operation instead of bypassing a newer same-reminder retry time", async () => {
+    const snapshot = snapshotWithOutbox();
+    const replacement = { ...snapshot.notificationOutbox[0]!, id: "newer-operation", attemptCount: 1, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    snapshot.notificationOutbox.push(replacement);
+    const repository = memory(snapshot);
+    let sent = 0;
+    await flushOutbox({ repository, now: () => now, api: { upsert: async () => { sent++; }, cancel: async () => {} } });
+    expect(sent).toBe(0);
+    expect((await repository.load()).notificationOutbox).toEqual([replacement]);
+  });
+
+  it("does not renew an obsolete in-flight conflict over a newer queued operation", async () => {
+    const snapshot = snapshotWithOutbox();
+    const replacement = { ...snapshot.notificationOutbox[0]!, id: "concurrent-operation", attemptCount: 1, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: {
+      upsert: async () => {
+        const current = await repository.load();
+        await repository.save({ ...current, notificationOutbox: [...current.notificationOutbox, replacement] });
+        throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT");
+      }, cancel: async () => {},
+    } });
+    expect((await repository.load()).notificationOutbox).toEqual([replacement]);
+  });
+
+  it("keeps a reused mapping when an older cancellation completes after a new operation was saved", async () => {
+    const snapshot = snapshotWithOutbox("cancel");
+    const replacement = { ...snapshot.notificationOutbox[0]!, id: "concurrent-registration", operation: "upsert" as const, scheduledAt: now, notificationType: "task_review" as const, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: {
+      upsert: async () => {},
+      cancel: async () => {
+        const current = await repository.load();
+        await repository.save({ ...current, notificationOutbox: [...current.notificationOutbox, replacement] });
+      },
+    } });
+    const saved = await repository.load();
+    expect(saved.notificationOutbox).toEqual([replacement]);
+    expect(saved.reminderMap).toEqual(snapshot.reminderMap);
+  });
+
+  it("does not replace another reminder's throttled retry when renewing a conflicted operation", async () => {
+    const snapshot = snapshotWithOutbox();
+    const secondId = "33333333-3333-4333-8333-333333333333";
+    snapshot.tasks.push({ ...snapshot.tasks[0]!, id: "task-2" });
+    snapshot.reminderMap.push({ reminderId: secondId, taskId: "task-2", taskRevision: 1, createdAt: now });
+    const throttled = { ...snapshot.notificationOutbox[0]!, id: "throttled", reminderId: secondId, attemptCount: 1, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    snapshot.notificationOutbox.push(throttled);
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: { upsert: async () => { throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT"); }, cancel: async () => {} } });
+    expect((await repository.load()).notificationOutbox).toContainEqual(throttled);
+  });
+
+  it("drops a pending registration whose task is already completed even if its revision was retained", async () => {
+    const snapshot = snapshotWithOutbox();
+    snapshot.tasks[0]!.status = "completed";
+    const repository = memory(snapshot);
+    let sent = 0;
+    await flushOutbox({ repository, now: () => now, api: { upsert: async () => { sent++; }, cancel: async () => {} } });
+    expect(sent).toBe(0);
+    expect((await repository.load()).notificationOutbox).toEqual([]);
+  });
+
   it("keeps local edits and retries a server error exponentially", async () => {
     const repository = memory(snapshotWithOutbox());
     const result = await flushOutbox({ repository, now: () => now, api: { upsert: async () => { throw new NotificationApiError(503); }, cancel: async () => undefined } });
@@ -80,7 +167,7 @@ describe("flushOutbox", () => {
     const queued = (await repository.load()).notificationOutbox;
     expect(queued).toHaveLength(2);
     expect(queued.map((item) => item.reminderId).sort()).toEqual(["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]);
-    expect(queued.every((item) => item.id !== "outbox" && item.operation === "upsert" && item.attemptCount === 0)).toBe(true);
+    expect(queued.every((item) => item.id !== "outbox" && item.operation === "upsert" && item.attemptCount === 1 && item.nextAttemptAt === "2026-08-04T08:01:00.000Z")).toBe(true);
   });
 
   it("renews a conflicted task operation without replacing a concurrent global series", async () => {

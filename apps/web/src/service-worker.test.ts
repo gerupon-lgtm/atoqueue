@@ -3,6 +3,35 @@ import { genericNotification, handleNotificationClick, handlePush } from "./serv
 
 describe("service worker notification behavior", () => {
   afterEach(() => vi.useRealTimers());
+  it.each(["today", "inbox"])("F-015 keeps a stale %s push quiet without replacing a live notification from the same group", async path => {
+    const show = vi.fn();
+    const send = (reminderId: string, active: boolean) => handlePush(JSON.stringify({
+      type: "review_due", reminderId, url: `/${path}?reminder=${reminderId}`, groupId: "0240ed4ae646d5c0",
+    }), show, async () => active);
+    await send("22222222-2222-4222-8222-222222222222", true);
+    await send("33333333-3333-4333-8333-333333333333", false);
+    const [live, stale] = show.mock.calls.map(call => call[1]);
+    expect(live).toMatchObject({ body: genericNotification.body, vibrate: [200, 100, 200] });
+    expect(stale).toMatchObject({ silent: true, body: "この通知の対象は現在ありません。" });
+    expect(stale).not.toHaveProperty("vibrate");
+    expect(stale.tag).not.toBe(live.tag);
+    expect(stale.data).toEqual({ inactive: true });
+  });
+
+  it("F-015 leaves normal alerts enabled when the device index cannot be read", async () => {
+    const show = vi.fn();
+    const reminderId = "22222222-2222-4222-8222-222222222222";
+    const check = vi.fn().mockRejectedValue(new Error("storage unavailable"));
+    await handlePush(JSON.stringify({ type: "review_due", reminderId, url: `/today?reminder=${reminderId}` }), show, check);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(show.mock.calls[0][1]).toMatchObject({ body: genericNotification.body, vibrate: [200, 100, 200] });
+  });
+
+  it("F-015 a quiet notice never opens an unrelated review", async () => {
+    const openWindow = vi.fn();
+    await handleNotificationClick({ inactive: true }, { matchAll: async () => [], openWindow });
+    expect(openWindow).not.toHaveBeenCalled();
+  });
   it("accepts the real dispatcher payload while retaining only its anonymous reminder context", async () => {
     const showNotification = vi.fn();
     const reminderId = "22222222-2222-4222-8222-222222222222";

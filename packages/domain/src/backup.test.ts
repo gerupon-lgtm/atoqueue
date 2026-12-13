@@ -99,6 +99,18 @@ function snapshot(): AppSnapshot {
 }
 
 describe("local backup", () => {
+  it("F-014 F-017 keeps a pending cancellation and its retry deadline across restore even after the mapping has gone", async () => {
+    const current = snapshot();
+    const cancel = {
+      id: "pending-cancel", operation: "cancel" as const, reminderId: "already-removed",
+      taskRevision: 2, attemptCount: 1, nextAttemptAt: "2026-08-04T09:05:00.000Z", createdAt: now,
+    };
+    current.notificationOutbox.push(cancel);
+    const serialized = await createBackup(snapshot(), now);
+    const restored = await restoreBackup({ current, serialized, now });
+    expect(restored.notificationOutbox.filter(item => item.reminderId === cancel.reminderId)).toEqual([cancel]);
+    expect(restored.notificationOutbox.filter(item => item.reminderId === "old-reminder")).toMatchObject([{ operation: "cancel" }]);
+  });
   it("F-017 restores app-generated capture and classification event IDs unchanged", async () => {
     const empty = createEmptySnapshot({
       appVersion: "mvp-1.35.1",

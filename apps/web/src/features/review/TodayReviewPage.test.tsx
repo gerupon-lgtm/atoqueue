@@ -105,6 +105,17 @@ function repositoryWithSnapshot(initial: AppSnapshot): AppRepository {
 describe("TodayReviewPage", () => {
   afterEach(cleanup);
 
+  it("F-015 never presents another unfinished task as the target of an expired notification", async () => {
+    const repository = repositoryWithSession([task("別の用件")]);
+    const before = await repository.load();
+    render(<TodayReviewPage preferredReminderId="gone" repository={repository} now={() => now} calendar={calendar} />);
+    expect(await screen.findByText("この端末では通知の対象を確認できません。")).toBeTruthy();
+    expect(screen.queryByText("タスク 別の用件")).toBeNull();
+    expect(await repository.load()).toEqual(before);
+    fireEvent.click(screen.getByRole("button", { name: "今日の確認を開く" }));
+    expect(await screen.findByText("タスク 別の用件")).toBeTruthy();
+  });
+
   it("F-007 F-009 F-010 NF-010 defaults a newly opened date choice to today in the configured zone and preserves an edited choice", async () => {
     let timestamp = "2026-10-15T14:30:00.000Z";
     const clock = () => timestamp;
