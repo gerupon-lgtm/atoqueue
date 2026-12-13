@@ -76,12 +76,17 @@ describe("flushOutbox", () => {
     const snapshot = snapshotWithOutbox();
     const secondId = "33333333-3333-4333-8333-333333333333";
     snapshot.tasks.push({ ...snapshot.tasks[0]!, id: "task-2" });
-    snapshot.reminderMap.push({ reminderId: secondId, taskId: "task-2", taskRevision: 1, createdAt: now });
+    snapshot.reminderMap.push({ reminderId: secondId, taskId: "task-2", taskRevision: snapshot.tasks[1]!.revision, createdAt: now });
     const throttled = { ...snapshot.notificationOutbox[0]!, id: "throttled", reminderId: secondId, attemptCount: 1, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
     snapshot.notificationOutbox.push(throttled);
     const repository = memory(snapshot);
     await flushOutbox({ repository, now: () => now, api: { upsert: async () => { throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT"); }, cancel: async () => {} } });
     expect((await repository.load()).notificationOutbox).toContainEqual(throttled);
+    const sent: string[] = [];
+    await flushOutbox({ repository, now: () => throttled.nextAttemptAt, api: {
+      upsert: async item => { sent.push(item.id); }, cancel: async () => {},
+    } });
+    expect(sent.filter(id => id === throttled.id)).toHaveLength(1);
   });
 
   it("drops a pending registration whose task is already completed even if its revision was retained", async () => {
