@@ -494,6 +494,8 @@ try {
     assert.equal(stored.scheduled_at, job.expected);
     assert.equal(stored.status, "pending");
     assert.equal(stored.repeat_anchor_at, null);
+    // A delivered occurrence must not spend the next occurrence's retries.
+    assert.equal(stored.attempt_count, 0);
     assert.equal(
       failedPayloads.find((payload) => payload.reminderId === job.reminderId)
         .groupId,

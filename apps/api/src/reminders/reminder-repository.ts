@@ -112,7 +112,7 @@ export class InMemoryReminderRepository implements ReminderRepository {
   async rescheduleAfterSend(reminderId: string, claimedAt: string, nextScheduledAt: string, now: string): Promise<void> {
     const job = this.jobs.get(reminderId);
     if (!job || this.devices.get(job.deviceId)?.status !== "active") return;
-    this.updateClaim(reminderId, claimedAt, { status: "pending", scheduledAt: nextScheduledAt, repeatAnchorAt: null, claimedAt: null, sentAt: now, updatedAt: now, lastErrorCode: null });
+    this.updateClaim(reminderId, claimedAt, { status: "pending", scheduledAt: nextScheduledAt, repeatAnchorAt: null, attemptCount: 0, claimedAt: null, sentAt: now, updatedAt: now, lastErrorCode: null });
   }
   async retry(reminderId: string, claimedAt: string, scheduledAt: string, attemptCount: number, now: string, errorCode: string): Promise<void> {
     const job = this.jobs.get(reminderId);
@@ -214,7 +214,7 @@ export class PgReminderRepository implements ReminderRepository {
     return { ...job, appId: row.app_id ?? "atoqueue", protocolVersion: row.protocol_version ?? 1, subscription: { endpoint: row.endpoint, p256dh: row.p256dh, auth: row.auth } };
   }
   async markSent(id: string, claimedAt: string, now: string): Promise<void> { await this.pool.query("UPDATE reminder_jobs SET status='sent', sent_at=$1, claimed_at=NULL, last_error_code=NULL, updated_at=$1 WHERE id=$2 AND status='claimed' AND claimed_at=$3", [now, id, claimedAt]); }
-  async rescheduleAfterSend(id: string, claimedAt: string, nextScheduledAt: string, now: string): Promise<void> { await this.withActiveDeviceLock(id, (client) => client.query("UPDATE reminder_jobs SET status='pending', scheduled_at=$1, repeat_anchor_at=NULL, sent_at=$2, claimed_at=NULL, last_error_code=NULL, updated_at=$2 WHERE id=$3 AND status='claimed' AND claimed_at=$4", [nextScheduledAt, now, id, claimedAt]).then(() => undefined)); }
+  async rescheduleAfterSend(id: string, claimedAt: string, nextScheduledAt: string, now: string): Promise<void> { await this.withActiveDeviceLock(id, (client) => client.query("UPDATE reminder_jobs SET status='pending', scheduled_at=$1, repeat_anchor_at=NULL, attempt_count=0, sent_at=$2, claimed_at=NULL, last_error_code=NULL, updated_at=$2 WHERE id=$3 AND status='claimed' AND claimed_at=$4", [nextScheduledAt, now, id, claimedAt]).then(() => undefined)); }
   async retry(id: string, claimedAt: string, scheduledAt: string, attemptCount: number, now: string, errorCode: string): Promise<void> { await this.withActiveDeviceLock(id, (client) => client.query("UPDATE reminder_jobs SET status='pending', repeat_anchor_at=COALESCE(repeat_anchor_at, scheduled_at), scheduled_at=$1, attempt_count=$2, claimed_at=NULL, last_error_code=$3, updated_at=$4 WHERE id=$5 AND status='claimed' AND claimed_at=$6", [scheduledAt, attemptCount, errorCode, now, id, claimedAt]).then(() => undefined)); }
   async fail(id: string, claimedAt: string, attemptCount: number, now: string, errorCode: string): Promise<void> { await this.pool.query("UPDATE reminder_jobs SET status='failed', attempt_count=$1, claimed_at=NULL, last_error_code=$2, updated_at=$3 WHERE id=$4 AND status='claimed' AND claimed_at=$5", [attemptCount, errorCode, now, id, claimedAt]); }
   async disableDeviceAndFailPending(deviceId: string, reminderId: string, claimedAt: string, now: string, errorCode: string, expectedSubscription?: PushSubscriptionRecord, expectedIdempotencyKey?: string): Promise<boolean> {
