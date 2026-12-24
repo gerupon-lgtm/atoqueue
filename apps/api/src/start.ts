@@ -14,11 +14,17 @@ export interface RunningApi {
 }
 
 export function installReminderPoll(
-  dispatcher: Pick<ReminderDispatcher, "dispatchDue">,
+  dispatcher: Pick<ReminderDispatcher, "recoverStaleClaims" | "dispatchDue">,
   reportFailure: (error: unknown) => void = () => undefined,
 ): () => void {
   const timer = setInterval(() => {
-    void dispatcher.dispatchDue().catch(reportFailure);
+    // A quick restart leaves claims too recent for the startup recovery, so
+    // every poll checks again. Recovery trouble must not block due deliveries.
+    void dispatcher
+      .recoverStaleClaims()
+      .catch(reportFailure)
+      .then(() => dispatcher.dispatchDue())
+      .catch(reportFailure);
   }, 5 * 60_000);
   timer.unref();
   return () => clearInterval(timer);
