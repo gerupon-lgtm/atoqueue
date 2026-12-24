@@ -106,7 +106,7 @@ VAPID公開鍵はAPIから取得する。VAPID private key、あとキューま�
 | 413 | `PAYLOAD_TOO_LARGE` | requestを縮小する。業務データを追加しない |
 | 429 | `RATE_LIMITED` | `Retry-After`秒以上待って同じ操作を再送する |
 | 500 | `INTERNAL_ERROR` | 指数的に待って同じ操作を再送する |
-| 503 | `PUSH_UNAVAILABLE` | 指数的に待って同じ操作を再送する |
+| 503 | `PUSH_UNAVAILABLE` | `Retry-After`があればその秒数以上、なければ指数的に待って同じ操作を再送する。管理者によるアプリ単位の停止中にも返る |
 
 ## 7. Endpoint仕様
 

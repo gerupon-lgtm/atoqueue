@@ -24,7 +24,12 @@ const ApplicationSchema = z
 export type NotificationApplicationConfig = z.infer<typeof ApplicationSchema>;
 export class ApplicationRegistry {
   private readonly entries = new Map<string, NotificationApplicationConfig>();
-  constructor(input: unknown = [], development = false) {
+  private readonly paused: ReadonlySet<string>;
+  constructor(
+    input: unknown = [],
+    development = false,
+    pausedAppIds: readonly string[] = [],
+  ) {
     const parsed = z.array(ApplicationSchema).safeParse(input);
     if (!parsed.success)
       throw new Error("Invalid notification application registry.");
@@ -59,9 +64,20 @@ export class ApplicationRegistry {
       }
       this.entries.set(item.appId, structuredClone(item));
     }
+    // A typo must not look like a successful pause.
+    if (pausedAppIds.some((appId) => !this.entries.has(appId)))
+      throw new Error("Invalid paused application.");
+    this.paused = new Set(pausedAppIds);
   }
   get(appId: string): NotificationApplicationConfig | undefined {
     const value = this.entries.get(appId);
     return value && structuredClone(value);
+  }
+  /** Paused apps keep their data and accept cancellations, but start nothing. */
+  isPaused(appId: string): boolean {
+    return this.paused.has(appId);
+  }
+  pausedAppIds(): string[] {
+    return [...this.paused];
   }
 }

@@ -39,7 +39,12 @@ export class ReminderDispatcher {
     const dueBefore = new Date(
       now.getTime() + this.deliveryLeadSeconds * 1_000,
     ).toISOString();
-    const jobs = await this.repository.claimDue(claimedAt, 100, dueBefore);
+    const jobs = await this.repository.claimDue(
+      claimedAt,
+      100,
+      dueBefore,
+      this.applications?.pausedAppIds(),
+    );
     await Promise.all(jobs.map((job) => this.send(job, now, dueBefore)));
   }
 
@@ -130,8 +135,19 @@ export class ReminderDispatcher {
           // An expired old endpoint must not disable a subscription replaced
           // while its send was in flight. Retry only the still-current claim.
           if (!(await this.repository.findCurrentClaim(job))) return;
-          await this.handleTemporary(job.id, claimedAt, job.attemptCount, now, `push_${result.statusCode}`);
-          this.recordOutcome(job, job.attemptCount >= 3 ? "failed" : "retry", `push_${result.statusCode}`, job.attemptCount + 1);
+          await this.handleTemporary(
+            job.id,
+            claimedAt,
+            job.attemptCount,
+            now,
+            `push_${result.statusCode}`,
+          );
+          this.recordOutcome(
+            job,
+            job.attemptCount >= 3 ? "failed" : "retry",
+            `push_${result.statusCode}`,
+            job.attemptCount + 1,
+          );
           return;
         }
         this.recordOutcome(

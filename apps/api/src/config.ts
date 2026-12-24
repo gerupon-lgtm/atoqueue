@@ -40,6 +40,12 @@ export type ApiConfig = {
   deadlineDeliveryLeadSeconds: number;
 };
 
+// Kept outside the registry JSON so that a rollback to a release without this
+// setting ignores it instead of failing to start every application.
+function parsePausedApps(value = ""): string[] {
+  return value.trim() === "" ? [] : value.split(",").map((id) => id.trim());
+}
+
 export function loadConfig(
   environment: NodeJS.ProcessEnv = process.env,
 ): ApiConfig {
@@ -59,6 +65,7 @@ export function loadConfig(
   const applications = new ApplicationRegistry(
     registryInput,
     environment.NODE_ENV === "development",
+    parsePausedApps(environment.NOTIFICATION_PAUSED_APPS),
   );
   const parsed = ConfigSchema.parse({
     PORT: environment.PORT,
