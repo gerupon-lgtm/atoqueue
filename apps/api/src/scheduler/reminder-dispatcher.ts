@@ -40,12 +40,13 @@ export class ReminderDispatcher {
       now.getTime() + this.deliveryLeadSeconds * 1_000,
     ).toISOString();
     const jobs = await this.repository.claimDue(claimedAt, 100, dueBefore);
-    await Promise.all(jobs.map((job) => this.send(job, now)));
+    await Promise.all(jobs.map((job) => this.send(job, now, dueBefore)));
   }
 
   private async send(
     selected: Awaited<ReturnType<ReminderRepository["claimDue"]>>[number],
     now: Date,
+    dueBefore: string,
   ): Promise<void> {
     let job = selected;
     const claimedAt = job.claimedAt;
@@ -107,7 +108,7 @@ export class ReminderDispatcher {
           await this.repository.rescheduleAfterSend(
             job.id,
             claimedAt,
-            nextScheduledAt(new Date(occurrenceAt), job.repeatCadence),
+            nextUpcomingAt(occurrenceAt, job.repeatCadence, dueBefore),
             now.toISOString(),
           );
         else
@@ -239,6 +240,19 @@ function notificationGroupId(
     .update(`${notificationType}\0${scheduledAt}`)
     .digest("hex")
     .slice(0, 16);
+}
+
+// After an outage one delivery stands for every missed occurrence, including one
+// already inside the delivery lead. The planned schedule itself never shifts.
+function nextUpcomingAt(
+  occurrenceAt: string,
+  cadence: "daily" | "weekly" | "monthly",
+  dueBefore: string,
+): string {
+  let next = nextScheduledAt(new Date(occurrenceAt), cadence);
+  while (Date.parse(next) <= Date.parse(dueBefore))
+    next = nextScheduledAt(new Date(next), cadence);
+  return next;
 }
 
 function nextScheduledAt(
