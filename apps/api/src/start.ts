@@ -7,18 +7,24 @@ import { ApplicationPushClient } from "./push/application-push-client.js";
 import { ReminderDispatcher } from "./scheduler/reminder-dispatcher.js";
 import { buildProductionApp } from "./server.js";
 
-export const API_VERSION = "mvp-1.37.0";
+export const API_VERSION = "mvp-1.38.0";
 
 export interface RunningApi {
   close(): Promise<void>;
 }
 
 export function installReminderPoll(
-  dispatcher: Pick<ReminderDispatcher, "dispatchDue">,
+  dispatcher: Pick<ReminderDispatcher, "recoverStaleClaims" | "dispatchDue">,
   reportFailure: (error: unknown) => void = () => undefined,
 ): () => void {
   const timer = setInterval(() => {
-    void dispatcher.dispatchDue().catch(reportFailure);
+    // A quick restart leaves claims too recent for the startup recovery, so
+    // every poll checks again. Recovery trouble must not block due deliveries.
+    void dispatcher
+      .recoverStaleClaims()
+      .catch(reportFailure)
+      .then(() => dispatcher.dispatchDue())
+      .catch(reportFailure);
   }, 5 * 60_000);
   timer.unref();
   return () => clearInterval(timer);

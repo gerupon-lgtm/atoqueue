@@ -13,6 +13,7 @@ v1とv2のVAPID鍵は起動時に検証する。不正な鍵対を「起動成�
 | --- | --- | --- |
 | `NOTIFICATION_V2_ENABLED` | `false` | `true`のときv2 routeを公開。`true`/`false`以外は起動時エラー |
 | `NOTIFICATION_APPLICATIONS_JSON` | `[]` | 管理下の別アプリのRegistry配列 |
+| `NOTIFICATION_PAUSED_APPS` | 空 | 停止するappIdのカンマ区切り。RegistryにないappId、`atoqueue`、空要素は起動時エラー |
 | `NODE_ENV` | 未指定 | `development`の場合だけlocalhostのHTTP Originを許可 |
 
 Registry要素は次の全フィールドを持つ。未知フィールド、重複appId・Origin、予約名`atoqueue`、不正キー、非HTTPS Originは起動時に拒否する。
@@ -42,6 +43,32 @@ Registry要素は次の全フィールドを持つ。未知フィールド、重
 7. v1安定確認後に新アプリの設定を追加し、v2を有効化する。APIを再起動し、当該アプリのOriginから登録・予約・配送・クリック遷移・取消を確認する。
 
 `target=all`は従来どおりPWAとAPIの両方、`target=pwa`はPWAだけを配置する。API先行期間はPWAの版とAPIの版が異なるため、公開中のPWAを未更新と誤診しない。
+
+## 再起動前の設定確認
+
+設定に誤りがあるとAPI全体が起動せず、あとキューの通知も止まる。`/etc/atoqueue/notification-api.env`を直接書き換えて再起動せず、候補ファイルで起動時と同じ検査を通してから置き換える。DBへ接続せず、値も表示しない。
+
+```bash
+sudo install -o root -g root -m 0600 /etc/atoqueue/notification-api.env /etc/atoqueue/notification-api.env.next
+sudoedit /etc/atoqueue/notification-api.env.next
+sudo systemd-run --wait --collect --pipe --quiet \
+  --property=User=atoqueue --property=Group=atoqueue \
+  --property=EnvironmentFile=/etc/atoqueue/notification-api.env.next \
+  --property=WorkingDirectory=/opt/atoqueue/releases/current/apps/api \
+  /opt/atoqueue/runtime/node/bin/node --input-type=module \
+  --eval 'const { loadConfig } = await import("./dist/config.js"); try { loadConfig(process.env); console.log("OK"); } catch { console.log("NG"); process.exitCode = 1; }'
+```
+
+`OK`の場合だけ、現在のファイルを控えてから置き換えて再起動する。再起動後に`/healthz`を確認し、異常なら控えへ戻して再起動する。
+
+## アプリ単位の停止
+
+`NOTIFICATION_PAUSED_APPS=アプリID`を設定してAPIを再起動する。他のアプリの受付と配送は続く。ただし再起動中の短い中断は全アプリに及ぶ。
+
+- 停止中は、そのアプリの端末登録と予約作成・変更に`503 PUSH_UNAVAILABLE`と`Retry-After: 300`を返す。クライアントは操作を保持して後で再送する。
+- 予約の取消、端末の無効化、購読更新、公開鍵取得は受け付ける。
+- 予約は配送せず、試行回数も増やさずに残す。再開すると、取消されていない予約だけを配送する。繰り返し予約の過ぎた回は1回にまとめる。
+- この設定を知らない旧版は値を無視して配送を始める。停止を保ったまま旧版へ戻してはならない。
 
 ## v2停止とロールバック
 

@@ -38,6 +38,8 @@ export function installSecurity(app: FastifyInstance, allowedOrigin: string, app
   };
   app.addHook("preHandler", async (request) => {
     const route = request.routeOptions.url;
+    const startsWork = (request.method === "POST" && route === "/v2/apps/:appId/devices") || (request.method === "PUT" && route === "/v2/apps/:appId/reminders/:reminderId");
+    if (startsWork && applications?.isPaused((request.params as { appId: string }).appId)) throw new ApiError(503, "PUSH_UNAVAILABLE", "Application paused.", undefined, 300);
     if (request.method === "POST" && (route === "/v1/devices" || route === "/v2/apps/:appId/devices")) {
       const namespace = route === "/v1/devices" ? "atoqueue" : (request.params as { appId: string }).appId;
       consume(`${namespace}:registration-ip:${request.ip}`, 10, 60 * 60 * 1000);

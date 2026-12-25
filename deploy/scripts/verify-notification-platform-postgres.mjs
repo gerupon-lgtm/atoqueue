@@ -494,6 +494,8 @@ try {
     assert.equal(stored.scheduled_at, job.expected);
     assert.equal(stored.status, "pending");
     assert.equal(stored.repeat_anchor_at, null);
+    // A delivered occurrence must not spend the next occurrence's retries.
+    assert.equal(stored.attempt_count, 0);
     assert.equal(
       failedPayloads.find((payload) => payload.reminderId === job.reminderId)
         .groupId,
@@ -503,6 +505,93 @@ try {
   }
   console.log(
     "PASS actual PostgreSQL retry preserves daily/weekly/monthly occurrence time and notification group",
+  );
+
+  // F-019: pausing one app must hold only its own reservations, and an overdue
+  // repeat is sent once after an outage. Synthetic rows and send client only.
+  const trio = [
+    ["atoqueue", 1],
+    ["sample-a", 2],
+    ["sample-b", 2],
+  ];
+  const trioIds = new Map();
+  for (const [appId, protocolVersion] of trio) {
+    const deviceId = randomUUID();
+    const reminderId = randomUUID();
+    trioIds.set(appId, { deviceId, reminderId });
+    await pool.query(
+      "INSERT INTO device_subscriptions (id,device_id,endpoint,p256dh,auth,secret_hash,status,created_at,updated_at,app_id,protocol_version) VALUES ($1,$2,$3,'key','auth','synthetic-only','active',$4,$4,$5,$6)",
+      [
+        randomUUID(),
+        deviceId,
+        `https://push.example/trio-${appId}`,
+        now,
+        appId,
+        protocolVersion,
+      ],
+    );
+    await reminders.upsert({
+      id: reminderId,
+      deviceId,
+      scheduledAt: now,
+      notificationType: protocolVersion === 1 ? "task_review" : "review_due",
+      ...(protocolVersion === 2 ? { routeKey: "review" } : {}),
+      repeatCadence: "daily",
+      idempotencyKey: randomUUID(),
+      now,
+    });
+  }
+  const trioSends = [];
+  const dispatchTrio = (registry, at) =>
+    new ReminderDispatcher(
+      reminders,
+      {
+        send: async (input) => {
+          if (input.subscription.endpoint.includes("/trio-"))
+            trioSends.push(input.subscription.endpoint.split("/trio-")[1]);
+          return { statusCode: 201 };
+        },
+      },
+      () => new Date(at),
+      300,
+      registry,
+    ).dispatchDue();
+  const trioRow = async (appId) =>
+    (
+      await pool.query("SELECT * FROM reminder_jobs WHERE id=$1", [
+        trioIds.get(appId).reminderId,
+      ])
+    ).rows[0];
+  const pausedRegistry = new ApplicationRegistry(configs, false, ["sample-b"]);
+  await dispatchTrio(pausedRegistry, now);
+  assert.deepEqual(trioSends.sort(), ["atoqueue", "sample-a"]);
+  assert.equal((await trioRow("sample-b")).status, "pending");
+  assert.equal((await trioRow("sample-b")).attempt_count, 0);
+  assert.equal((await trioRow("sample-b")).scheduled_at, now);
+  trioSends.length = 0;
+  for (const at of [
+    "2026-09-16T15:00:00.000Z",
+    "2026-09-16T15:05:00.000Z",
+    "2026-09-16T15:10:00.000Z",
+  ])
+    await dispatchTrio(applications, at);
+  assert.deepEqual(trioSends.sort(), ["atoqueue", "sample-a", "sample-b"]);
+  for (const [appId] of trio) {
+    assert.equal(
+      (await trioRow(appId)).scheduled_at,
+      "2026-09-17T12:00:00.000Z",
+    );
+    assert.equal(
+      await reminders.cancel(
+        trioIds.get(appId).deviceId,
+        trioIds.get(appId).reminderId,
+        now,
+      ),
+      "cancelled",
+    );
+  }
+  console.log(
+    "PASS one paused app is held without affecting the other two, and overdue repeats are sent once",
   );
 
   // F-019 / NF-014: mutations commit after selection and before the fresh send read.

@@ -1,7 +1,9 @@
 import { expect, test, type Worker } from "@playwright/test";
 import { createEmptySnapshot, type Task } from "../../../packages/domain/src";
 
-const now = "2026-12-13T08:00:00.000Z";
+// The worker keeps the real clock and drops retired IDs after 48 hours, so a
+// hard-coded date would make these checks fail two days later.
+const now = `${new Date().toISOString().slice(0, 10)}T08:00:00.000Z`;
 const first = "11111111-1111-4111-8111-111111111111";
 const second = "22222222-2222-4222-8222-222222222222";
 const unknown = "33333333-3333-4333-8333-333333333333";
