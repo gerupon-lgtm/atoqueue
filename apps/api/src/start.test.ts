@@ -4,7 +4,7 @@ import { ReminderDispatcher } from "./scheduler/reminder-dispatcher.js";
 import { API_VERSION, installReminderPoll, startServer } from "./start.js";
 
 it("publishes the release version used by the production entrypoint", () => {
-  expect(API_VERSION).toBe("mvp-1.37.0");
+  expect(API_VERSION).toBe("mvp-1.38.0");
 });
 
 describe("reminder polling", () => {
