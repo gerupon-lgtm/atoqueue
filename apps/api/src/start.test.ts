@@ -4,7 +4,7 @@ import { ReminderDispatcher } from "./scheduler/reminder-dispatcher.js";
 import { API_VERSION, installReminderPoll, startServer } from "./start.js";
 
 it("publishes the release version used by the production entrypoint", () => {
-  expect(API_VERSION).toBe("mvp-1.38.0");
+  expect(API_VERSION).toBe("mvp-1.39.0");
 });
 
 describe("reminder polling", () => {
@@ -120,4 +120,40 @@ describe("notification API startup", () => {
     setIntervalSpy.mockRestore();
     clearIntervalSpy.mockRestore();
   });
+});
+
+it("F-022 keeps reminders and schedules from holding each other up", async () => {
+  vi.useFakeTimers();
+  const schedules = {
+    recoverStaleClaims: vi.fn(async () => undefined),
+    dispatchDue: vi.fn(async () => {
+      throw new Error("schedule store unavailable");
+    }),
+  };
+  const reminders = {
+    recoverStaleClaims: vi.fn(async () => undefined),
+    dispatchDue: vi.fn(async () => undefined),
+  };
+  const reportFailure = vi.fn();
+  const listen = vi.fn(async () => undefined);
+  const api = await startServer({
+    app: { listen, close: async () => undefined },
+    pool: { end: async () => undefined },
+    dispatcher: reminders,
+    scheduleDispatcher: schedules,
+    port: 3030,
+    reportFailure,
+  });
+  try {
+    expect(listen).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(reminders.dispatchDue).toHaveBeenCalledTimes(2);
+    expect(schedules.dispatchDue).toHaveBeenCalledTimes(2);
+    expect(reportFailure).toHaveBeenCalledTimes(2);
+    await api.close();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(schedules.dispatchDue).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

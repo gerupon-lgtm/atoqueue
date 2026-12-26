@@ -4,17 +4,27 @@ import { pathToFileURL } from "node:url";
 import { loadConfig } from "./config.js";
 import { PgReminderRepository } from "./reminders/reminder-repository.js";
 import { ApplicationPushClient } from "./push/application-push-client.js";
-import { ReminderDispatcher } from "./scheduler/reminder-dispatcher.js";
+import {
+  ReminderDispatcher,
+  type DeliveryObservation,
+} from "./scheduler/reminder-dispatcher.js";
+import { ScheduleDispatcher } from "./schedules/schedule-dispatcher.js";
+import { PgScheduleRepository } from "./schedules/schedule-repository.js";
 import { buildProductionApp } from "./server.js";
 
-export const API_VERSION = "mvp-1.38.0";
+export const API_VERSION = "mvp-1.39.0";
 
 export interface RunningApi {
   close(): Promise<void>;
 }
 
+type Dispatcher = Pick<
+  ReminderDispatcher,
+  "recoverStaleClaims" | "dispatchDue"
+>;
+
 export function installReminderPoll(
-  dispatcher: Pick<ReminderDispatcher, "recoverStaleClaims" | "dispatchDue">,
+  dispatcher: Dispatcher,
   reportFailure: (error: unknown) => void = () => undefined,
 ): () => void {
   const timer = setInterval(() => {
@@ -36,20 +46,32 @@ export async function startServer(input: {
     close(): Promise<unknown>;
   };
   pool: { end(): Promise<unknown> };
-  dispatcher: Pick<ReminderDispatcher, "recoverStaleClaims" | "dispatchDue">;
+  dispatcher: Dispatcher;
+  scheduleDispatcher?: Dispatcher;
   port: number;
   reportFailure?: (error: unknown) => void;
 }): Promise<RunningApi> {
   const reportFailure = input.reportFailure ?? (() => undefined);
   let stopPolling: (() => void) | undefined;
+  let stopSchedules: (() => void) | undefined;
   try {
     await input.dispatcher.recoverStaleClaims();
     await input.dispatcher.dispatchDue();
     stopPolling = installReminderPoll(input.dispatcher, reportFailure);
+    if (input.scheduleDispatcher) {
+      const schedules = input.scheduleDispatcher;
+      // Not awaited: schedule trouble must not keep the other apps offline.
+      void schedules
+        .recoverStaleClaims()
+        .then(() => schedules.dispatchDue())
+        .catch(reportFailure);
+      stopSchedules = installReminderPoll(schedules, reportFailure);
+    }
     await input.app.listen({ host: "127.0.0.1", port: input.port });
     return {
       close: async () => {
         stopPolling?.();
+        stopSchedules?.();
         try {
           await input.app.close();
         } finally {
@@ -59,6 +81,7 @@ export async function startServer(input: {
     };
   } catch (error) {
     stopPolling?.();
+    stopSchedules?.();
     await input.app.close().catch(reportFailure);
     await input.pool.end().catch(reportFailure);
     throw error;
@@ -76,29 +99,40 @@ export async function start(
     version: input.version,
     environment,
   });
+  const push = new ApplicationPushClient(
+    {
+      publicKey: config.vapidPublicKey,
+      privateKey: config.vapidPrivateKey,
+      subject: config.vapidSubject,
+    },
+    config.applications,
+  );
+  const observe = (event: DeliveryObservation) => {
+    process.stdout.write(
+      `${JSON.stringify({ event: "notification_delivery", ...event })}\n`,
+    );
+  };
   const dispatcher = new ReminderDispatcher(
     new PgReminderRepository(pool),
-    new ApplicationPushClient(
-      {
-        publicKey: config.vapidPublicKey,
-        privateKey: config.vapidPrivateKey,
-        subject: config.vapidSubject,
-      },
-      config.applications,
-    ),
+    push,
     () => new Date(),
     config.deadlineDeliveryLeadSeconds,
     config.applications,
-    (event) => {
-      process.stdout.write(
-        `${JSON.stringify({ event: "notification_delivery", ...event })}\n`,
-      );
-    },
+    observe,
+  );
+  const scheduleDispatcher = new ScheduleDispatcher(
+    new PgScheduleRepository(pool),
+    push,
+    config.applications,
+    () => new Date(),
+    config.deadlineDeliveryLeadSeconds,
+    observe,
   );
   return startServer({
     app,
     pool,
     dispatcher,
+    scheduleDispatcher,
     port: config.port,
     reportFailure: () => {
       process.stderr.write("Reminder dispatch failed.\n");

@@ -14,6 +14,7 @@ v1とv2のVAPID鍵は起動時に検証する。不正な鍵対を「起動成�
 | `NOTIFICATION_V2_ENABLED` | `false` | `true`のときv2 routeを公開。`true`/`false`以外は起動時エラー |
 | `NOTIFICATION_APPLICATIONS_JSON` | `[]` | 管理下の別アプリのRegistry配列 |
 | `NOTIFICATION_PAUSED_APPS` | 空 | 停止するappIdのカンマ区切り。RegistryにないappId、`atoqueue`、空要素は起動時エラー |
+| `NOTIFICATION_SCHEDULE_APPS` | 空 | 繰り返し規則（F-022）を許可するappIdのカンマ区切り。Registryにない値は起動時エラー |
 | `NODE_ENV` | 未指定 | `development`の場合だけlocalhostのHTTP Originを許可 |
 
 Registry要素は次の全フィールドを持つ。未知フィールド、重複appId・Origin、予約名`atoqueue`、不正キー、非HTTPS Originは起動時に拒否する。
@@ -69,6 +70,14 @@ sudo systemd-run --wait --collect --pipe --quiet \
 - 予約の取消、端末の無効化、購読更新、公開鍵取得は受け付ける。
 - 予約は配送せず、試行回数も増やさずに残す。再開すると、取消されていない予約だけを配送する。繰り返し予約の過ぎた回は1回にまとめる。
 - この設定を知らない旧版は値を無視して配送を始める。停止を保ったまま旧版へ戻してはならない。
+
+## 繰り返し規則（F-022）
+
+- migration 005は表`notification_schedules`の追加だけを行う。配備前に[DB復旧手順](notification-db-recovery.md)の手動バックアップを取る。
+- 配備後、`NOTIFICATION_SCHEDULE_APPS`が空の間は規則の受付も配送も行わない。既存アプリの通知を確認してから対象アプリを加え、再起動する。
+- 対象から外すと受付と配送が止まり、保存済みの規則は残る。`NOTIFICATION_PAUSED_APPS`で止めた場合は、回答と変更だけを受け付ける。どちらも戻したときに、過ぎた回は1回にまとめて送る。
+- この機能を知らない旧版へ戻すと、規則は残るが配送されない。既存の予約には影響しない。
+- 祝日は`apps/api/src/schedules/calendar.ts`に2027年末まで登録している。内閣府の公表後に翌年分を追加する。
 
 ## v2停止とロールバック
 

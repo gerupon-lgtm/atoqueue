@@ -25,6 +25,9 @@ describe("initial migration", () => {
       "reminder_idempotency_operations",
       "device_idempotency_operations",
       "idx_device_subscriptions_app",
+      "notification_schedules",
+      "idx_notification_schedules_due",
+      "idx_notification_schedules_device",
     ]));
   });
 });

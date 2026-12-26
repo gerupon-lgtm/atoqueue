@@ -223,3 +223,26 @@ it("F-019 reads paused apps from a setting older releases ignore and rejects typ
   for (const invalid of ["tria1", "atoqueue", "trial,,other"])
     expect(() => load(invalid)).toThrow("Invalid paused application.");
 });
+
+it("F-022 enables schedules only for the listed applications", () => {
+  const vapid = keys();
+  const load = (schedules?: string, pausedApps = "") =>
+    loadConfig({
+      DATABASE_URL: "postgres://localhost/test",
+      VAPID_PUBLIC_KEY: vapid.publicKey,
+      VAPID_PRIVATE_KEY: vapid.privateKey,
+      VAPID_SUBJECT: "mailto:gerupon@gmail.com",
+      ALLOWED_ORIGIN: PWA_ORIGIN,
+      NOTIFICATION_APPLICATIONS_JSON: JSON.stringify(entries),
+      NOTIFICATION_PAUSED_APPS: pausedApps,
+      ...(schedules === undefined
+        ? {}
+        : { NOTIFICATION_SCHEDULE_APPS: schedules }),
+    }).applications;
+  expect(load().schedulesEnabled("trial")).toBe(false);
+  expect(load("trial").schedulesEnabled("trial")).toBe(true);
+  expect(load("trial").schedulesEnabled("other")).toBe(false);
+  expect(load("trial").deliverableScheduleAppIds()).toEqual(["trial"]);
+  expect(load("trial", "trial").deliverableScheduleAppIds()).toEqual([]);
+  expect(() => load("tria1")).toThrow("Invalid schedule application.");
+});

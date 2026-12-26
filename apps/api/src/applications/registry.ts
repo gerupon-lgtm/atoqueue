@@ -25,10 +25,12 @@ export type NotificationApplicationConfig = z.infer<typeof ApplicationSchema>;
 export class ApplicationRegistry {
   private readonly entries = new Map<string, NotificationApplicationConfig>();
   private readonly paused: ReadonlySet<string>;
+  private readonly schedules: ReadonlySet<string>;
   constructor(
     input: unknown = [],
     development = false,
     pausedAppIds: readonly string[] = [],
+    scheduleAppIds: readonly string[] = [],
   ) {
     const parsed = z.array(ApplicationSchema).safeParse(input);
     if (!parsed.success)
@@ -68,6 +70,9 @@ export class ApplicationRegistry {
     if (pausedAppIds.some((appId) => !this.entries.has(appId)))
       throw new Error("Invalid paused application.");
     this.paused = new Set(pausedAppIds);
+    if (scheduleAppIds.some((appId) => !this.entries.has(appId)))
+      throw new Error("Invalid schedule application.");
+    this.schedules = new Set(scheduleAppIds);
   }
   get(appId: string): NotificationApplicationConfig | undefined {
     const value = this.entries.get(appId);
@@ -79,5 +84,11 @@ export class ApplicationRegistry {
   }
   pausedAppIds(): string[] {
     return [...this.paused];
+  }
+  schedulesEnabled(appId: string): boolean {
+    return this.schedules.has(appId);
+  }
+  deliverableScheduleAppIds(): string[] {
+    return [...this.schedules].filter((appId) => !this.paused.has(appId));
   }
 }
