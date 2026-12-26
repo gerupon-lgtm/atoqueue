@@ -158,11 +158,7 @@ export class ReminderDispatcher {
         );
         return;
       }
-      const code = [400, 401, 403, 429, 500, 502, 503, 504].includes(
-        result.statusCode,
-      )
-        ? `push_${result.statusCode}`
-        : "push_other";
+      const code = pushErrorCode(result.statusCode);
       await this.handleTemporary(
         job.id,
         claimedAt,
@@ -248,7 +244,11 @@ export class ReminderDispatcher {
   }
 }
 
-function notificationGroupId(
+const REPORTED_STATUS = [400, 401, 403, 404, 410, 429, 500, 502, 503, 504];
+export const pushErrorCode = (statusCode: number): string =>
+  REPORTED_STATUS.includes(statusCode) ? `push_${statusCode}` : "push_other";
+
+export function notificationGroupId(
   notificationType: string,
   scheduledAt: string,
 ): string {

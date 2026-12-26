@@ -8,6 +8,7 @@ const migrations = [
   "002_recurring_reminders.sql",
   "003_daily_reminders.sql",
   "004_notification_platform.sql",
+  "005_notification_schedules.sql",
 ];
 const destinationDirectory = resolve(packageRoot, "dist/db/migrations");
 

@@ -41,8 +41,8 @@ export type ApiConfig = {
 };
 
 // Kept outside the registry JSON so that a rollback to a release without this
-// setting ignores it instead of failing to start every application.
-function parsePausedApps(value = ""): string[] {
+// one of these settings ignores it instead of failing to start every application.
+function parseAppIds(value = ""): string[] {
   return value.trim() === "" ? [] : value.split(",").map((id) => id.trim());
 }
 
@@ -65,7 +65,8 @@ export function loadConfig(
   const applications = new ApplicationRegistry(
     registryInput,
     environment.NODE_ENV === "development",
-    parsePausedApps(environment.NOTIFICATION_PAUSED_APPS),
+    parseAppIds(environment.NOTIFICATION_PAUSED_APPS),
+    parseAppIds(environment.NOTIFICATION_SCHEDULE_APPS),
   );
   const parsed = ConfigSchema.parse({
     PORT: environment.PORT,

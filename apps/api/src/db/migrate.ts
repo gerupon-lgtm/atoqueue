@@ -7,6 +7,7 @@ export async function applyInitialMigration(pool: Pool): Promise<void> {
   await applyRecurringRemindersMigration(pool);
   await applyDailyRemindersMigration(pool);
   await pool.query(await readFile(new URL("./migrations/004_notification_platform.sql", import.meta.url), "utf8"));
+  await pool.query(await readFile(new URL("./migrations/005_notification_schedules.sql", import.meta.url), "utf8"));
 }
 
 export async function applyRecurringRemindersMigration(pool: Pool): Promise<void> {

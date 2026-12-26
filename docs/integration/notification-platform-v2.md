@@ -26,7 +26,7 @@
 ### 2.2 行わないこと
 
 - アプリのタスク、メモ、利用者アカウントを保存する
-- 通知時刻を業務ルールから計算する
+- 通知時刻を業務ルールから計算する（7.7を許可したアプリの匿名規則を除く）
 - 通知タイトル、本文、任意URLを受け取る
 - OSが指定時刻どおり表示することを保証する
 - アプリ間で端末資格情報を共有する
@@ -242,6 +242,67 @@ Authorization: Bearer {deviceSecret}
 ```
 
 成功: `204 No Content`。同じ取消の再送も`204`とする。他端末または他アプリが所有する予約には`404`を返す。
+
+### 7.7 繰り返し規則の作成・全置換・確認（許可したアプリだけ）
+
+アプリを開かなくても繰り返しを続ける必要がある場合に使う。許可していないアプリには`404 APP_NOT_FOUND`を返す。
+
+```http
+PUT /v2/apps/sample-app/schedules/SCHEDULE_UUID
+Origin: https://sample.example.com
+Authorization: Bearer DEVICE_SECRET
+Content-Type: application/json
+```
+
+```json
+{
+  "deviceId": "DEVICE_UUID",
+  "revision": 3,
+  "status": "active",
+  "notificationKey": "review_due",
+  "routeKey": "review",
+  "time": "09:00",
+  "rule": {
+    "type": "monthly",
+    "start": "2027-01",
+    "until": null,
+    "everyMonths": 1,
+    "day": 31,
+    "shift": "before"
+  },
+  "leadDays": [],
+  "repeatDays": 3,
+  "periods": [{ "from": "2027-01-01", "to": null }],
+  "resolved": ["2027-01"],
+  "holdUntil": null
+}
+```
+
+- 毎回、規則の全体を送る。`revision`は変更のたびに増やす。同じ版と内容の再送は同じ結果になるため、`Idempotency-Key`は使わない。
+- `rule`は`{"type":"once","date":"2027-02-16"}`か上記の`monthly`。`day`は1〜31か`"last"`で、短い月は月末になる。`shift`は休日を前後の平日へ動かす。
+- `leadDays`は事前通知の日数、`repeatDays`は未回答のまま再通知する間隔。新しい予定日が来たら、その日から数え直す。
+- `periods`は通知を有効にした期間。`to`はその日を含まない。最後の期間の`to`が日付なら通知は止まる。期間外に来た予定日は未回答として数えない。
+- `resolved`は回答済みの回。`once`の規則は`"once"`、`monthly`は休日調整前の月`"YYYY-MM"`。
+- 規則の変更、再開、回答の取消では、過ぎた予定をすぐには送らず次の予定から始める。サーバー停止で過ぎた回は、復旧時に1回だけ送る。
+- 時刻と日付は日本時間として扱う。
+
+成功は新規`201`、更新・再送`200`。`nextAt`は次の予定（なければ`null`）、`holidaysThrough`は祝日を反映できる最終日。
+
+```json
+{
+  "appId": "sample-app",
+  "scheduleId": "SCHEDULE_UUID",
+  "revision": 3,
+  "status": "active",
+  "nextAt": "2027-02-26T00:00:00.000Z",
+  "holidaysThrough": "2027-12-31",
+  "updatedAt": "2027-02-01T00:00:00.000Z"
+}
+```
+
+`409 STALE_REVISION`は、より新しい版か、同じ版で違う内容が保存済みであることを示す。`GET /v2/apps/sample-app/schedules/SCHEDULE_UUID?deviceId=DEVICE_UUID`で保存済みの版を確認し、それより大きい版で現在の内容を送り直す。所有していないIDは`404 SCHEDULE_NOT_FOUND`、有効な規則が1端末1000件を超える登録は`400 INVALID_SCHEDULE`。アプリの停止中は新規だけ`503`とし、変更と回答は受け付ける。
+
+Pushの`reminderId`には規則IDが入る。同じ種類で予定時刻が同じ通知は`groupId`が同じになる。
 
 ## 8. Push payload仕様
 

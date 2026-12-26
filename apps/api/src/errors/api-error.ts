@@ -10,7 +10,9 @@ export type ErrorCode =
   | "PAYLOAD_TOO_LARGE"
   | "RATE_LIMITED"
   | "INTERNAL_ERROR"
-  | "PUSH_UNAVAILABLE";
+  | "PUSH_UNAVAILABLE"
+  | "SCHEDULE_NOT_FOUND"
+  | "STALE_REVISION";
 
 export class ApiError extends Error {
   constructor(

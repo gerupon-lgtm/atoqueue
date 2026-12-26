@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import argon2 from "argon2";
 import { ApiError } from "../errors/api-error.js";
 import type { DeviceRateLimiter } from "../plugins/security.js";
+import { authenticateDevice } from "../devices/authenticate-device.js";
 import type { DeviceRepository } from "../devices/device-repository.js";
 import type { ReminderRepository } from "./reminder-repository.js";
 import type { RepeatCadence } from "@atoqueue/contracts";
@@ -38,9 +38,7 @@ export class ReminderService {
   }
 
   private async authenticate(deviceId: string, bearer: string | undefined): Promise<void> {
-    const device = await this.devices.findByDeviceId(deviceId);
-    if (!device || (device.appId ?? "atoqueue") !== this.appId || (device.protocolVersion ?? 1) !== this.protocolVersion) throw new ApiError(404, "DEVICE_NOT_FOUND", "Device not found.");
-    if (!bearer || !(await argon2.verify(device.secretHash, bearer)) || device.status !== "active") throw new ApiError(401, "DEVICE_UNAUTHORIZED", "Device authentication failed.");
+    await authenticateDevice(this.devices, { appId: this.appId, protocolVersion: this.protocolVersion }, deviceId, bearer);
   }
 }
 

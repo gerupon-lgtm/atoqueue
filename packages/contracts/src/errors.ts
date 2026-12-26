@@ -13,6 +13,8 @@ export const ErrorCodeSchema = z.enum([
   "RATE_LIMITED",
   "INTERNAL_ERROR",
   "PUSH_UNAVAILABLE",
+  "SCHEDULE_NOT_FOUND",
+  "STALE_REVISION",
 ]);
 
 export const ErrorDetailSchema = z
