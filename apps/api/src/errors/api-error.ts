@@ -1,4 +1,6 @@
 export type ErrorCode =
+  | "APP_NOT_FOUND"
+  | "APP_ORIGIN_FORBIDDEN"
   | "INVALID_REQUEST"
   | "INVALID_SCHEDULE"
   | "DEVICE_UNAUTHORIZED"
@@ -8,7 +10,9 @@ export type ErrorCode =
   | "PAYLOAD_TOO_LARGE"
   | "RATE_LIMITED"
   | "INTERNAL_ERROR"
-  | "PUSH_UNAVAILABLE";
+  | "PUSH_UNAVAILABLE"
+  | "SCHEDULE_NOT_FOUND"
+  | "STALE_REVISION";
 
 export class ApiError extends Error {
   constructor(
