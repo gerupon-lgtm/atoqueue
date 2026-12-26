@@ -50,7 +50,7 @@ export const RecoverRequestSchema = z
   .strict()
   .refine((value) => value.code !== value.newCode);
 export const MemberCredentialSchema = z
-  .object({ memberId, memberSecret: secret, role })
+  .object({ memberId, memberSecret: secret, role, groupId: z.string().uuid() })
   .strict();
 export const LinkCodeResponseSchema = z
   .object({ code, expiresAt: z.iso.datetime() })
@@ -62,6 +62,8 @@ export const MemberListSchema = z
   .object({
     /** When the current recovery code was stored; null for receivers. */
     recoveryCodeAt: z.iso.datetime().nullable(),
+    /** Same for all linked devices, new after a recovery. Not a secret. */
+    groupId: z.string().uuid(),
     members: z.array(
       z
         .object({

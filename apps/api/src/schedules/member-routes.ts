@@ -113,8 +113,13 @@ export function registerMemberRoutes(
       secretHash: await argon2.hash(memberSecret, { type: argon2.argon2id }),
     };
   };
-  const answer = ({ id, role }: MemberRecord, memberSecret: string) =>
-    MemberCredentialSchema.parse({ memberId: id, memberSecret, role });
+  const answer = (member: MemberRecord, memberSecret: string) =>
+    MemberCredentialSchema.parse({
+      memberId: member.id,
+      memberSecret,
+      role: member.role,
+      groupId: member.spaceId,
+    });
 
   app.post(base, async (request, reply) => {
     const appId = open(request);
@@ -188,6 +193,7 @@ export function registerMemberRoutes(
       throw recoveryRefused();
     return reply.code(201).send({
       role: member.role,
+      groupId: member.spaceId,
       recoveryCodeAt: await members.recoveryCodeAt(member.spaceId),
     });
   });
@@ -209,6 +215,7 @@ export function registerMemberRoutes(
     const appId = open(request);
     const me = await admit(request, appId, target(request));
     return MemberListSchema.parse({
+      groupId: me.spaceId,
       recoveryCodeAt:
         me.role === "manager" ? await members.recoveryCodeAt(me.spaceId) : null,
       members: (await members.list(me)).map((item) => ({

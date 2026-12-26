@@ -310,7 +310,7 @@ Pushの`reminderId`には規則IDが入る。同じ種類で予定時刻が同�
 
 | 操作 | 要求 | 結果 |
 | --- | --- | --- |
-| 最初の端末 | `POST /members` `{"device":{"deviceId","deviceSecret"}}`（`device`は省略可） | `memberId`、`memberSecret`、`role`。7.7で登録済みの端末なら、その規則を引き継ぐ |
+| 最初の端末 | `POST /members` `{"device":{"deviceId","deviceSecret"}}`（`device`は省略可） | `memberId`、`memberSecret`、`role`、`groupId`。7.7で登録済みの端末なら、その規則を引き継ぐ |
 | コードの発行（管理） | `POST /members/{memberId}/codes` | 8桁の`code`と`expiresAt`（10分）。前のコードは無効になる |
 | 追加される端末 | `POST /members/accept` `{"code","device"}` | 役割は必ず`receiver`。最初の1台だけが成功し、ほかは`404 LINK_CODE_INVALID` |
 | 受信の切り替え | `PUT /members/{memberId}/receiving` `{"device":{…}}`または`{"device":null}` | 規則とほかの端末は変わらない |
@@ -320,6 +320,8 @@ Pushの`reminderId`には規則IDが入る。同じ種類で予定時刻が同�
 | 外す | `DELETE /members/{対象}?by={memberId}` | 自分、または管理からほかの端末。最後の1台なら規則も消える |
 
 `by`または`{memberId}`の`memberSecret`を`Authorization: Bearer`で送る。管理が必要な操作は`403 MANAGER_REQUIRED`、最後の管理端末を外す操作は`409 LAST_MANAGER`、外された端末は`401 MEMBER_UNAUTHORIZED`。
+
+`groupId`は連携した全端末で同じ番号で、復旧すると新しくなる。管理する端末が複数あるアプリは、`groupId`と対象の番号から`scheduleId`を決まった計算で作ると、同じ対象を二重に登録しない。
 
 7.7の`deviceId`の代わりに`memberId`を使い、変更には見ていた版を`base`として添える。別の端末が先に変えていれば`409 STALE_REVISION`になるので、`GET …?memberId=`で得た`definition`に自分の変更を重ね、より大きい版で送り直す。
 
@@ -331,7 +333,7 @@ Pushの`reminderId`には規則IDが入る。同じ種類で予定時刻が同�
 | --- | --- | --- |
 | 登録・作り直し（管理） | `PUT /members/{memberId}/recovery-code` `{"code"}` | 前のコードは無効。応答と一覧の`recoveryCodeAt`に登録日時が入る（受信だけの端末には`null`） |
 | 影響の確認 | `POST /members/recover/preview` `{"code"}` | `members`、`receiving`、`schedules`の数。何も変更しない |
-| 復旧 | `POST /members/recover` `{"code","memberId","memberSecret","newCode","device"}`（`device`は省略可） | 古い集まりの端末・受信・1件予約・連携コード・規則・復旧用コードをすべて無効にし、この端末だけの集まりを始める。応答は`role`と`recoveryCodeAt` |
+| 復旧 | `POST /members/recover` `{"code","memberId","memberSecret","newCode","device"}`（`device`は省略可） | 古い集まりの端末・受信・1件予約・連携コード・規則・復旧用コードをすべて無効にし、この端末だけの集まりを始める。応答は`role`、`groupId`、`recoveryCodeAt` |
 
 `memberId`（UUID）、`memberSecret`（32バイトの乱数のbase64url）、`newCode`は、送る前に端末で作って保存する。応答を受け取れなかったときは同じ内容で送り直す。復旧済みなら同じ結果になる。違うコード、使用済みのコードは`404 RECOVERY_CODE_INVALID`。
 

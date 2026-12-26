@@ -360,6 +360,20 @@ describe.skipIf(!database)("F-022 linked devices", () => {
     expect((await t.read(t.owner, id)).body.revision).toBe(2);
   });
 
+  it("names the group alike for its devices and anew after a recovery", async () => {
+    const t = await setup();
+    const pc = await t.join(t.owner);
+    const group = async (by: Member) => (await t.list(by)).body.groupId;
+    const { groupId } = pc as Member & { groupId: string };
+    expect([await group(t.owner), await group(pc)]).toEqual([groupId, groupId]);
+    expect(await group(await t.create())).not.toBe(groupId);
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    expect(await group((await t.recover(t.recovery(code))).member)).not.toBe(
+      groupId,
+    );
+  });
+
   it("P02 manages from a computer that never allowed notifications", async () => {
     const t = await setup();
     const pc = await t.join(t.owner);
@@ -632,6 +646,7 @@ describe.skipIf(!database)("F-022 linked devices", () => {
     expect(status).toBe(201);
     expect(body).toEqual({
       role: "manager",
+      groupId: (await t.list(member)).body.groupId,
       recoveryCodeAt: (await t.list(member)).body.recoveryCodeAt,
     });
     expect((await t.list(member)).body.members).toMatchObject([
