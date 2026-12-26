@@ -152,12 +152,22 @@ export class PgMemberRepository {
     );
   }
 
-  async list(spaceId: string): Promise<MemberRecord[]> {
-    const result = await this.pool.query<MemberRow>(
-      "SELECT * FROM notification_members WHERE space_id=$1 ORDER BY created_at, id",
-      [spaceId],
+  /** The group, or only the member itself while it is not a manager. */
+  async list(
+    member: MemberRecord,
+  ): Promise<(MemberRecord & { receiving: boolean })[]> {
+    const result = await this.pool.query<MemberRow & { receiving: boolean }>(
+      `SELECT member.*, COALESCE(device.status='active', FALSE) AS receiving
+       FROM notification_members member
+       LEFT JOIN device_subscriptions device ON device.device_id=member.device_id
+       WHERE member.space_id=$1 AND ($2 OR member.id=$3)
+       ORDER BY member.created_at, member.id`,
+      [member.spaceId, member.role === "manager", member.id],
     );
-    return result.rows.map(fromRow);
+    return result.rows.map((row) => ({
+      ...fromRow(row),
+      receiving: row.receiving,
+    }));
   }
 
   async setRole(input: {

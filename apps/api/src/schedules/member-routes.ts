@@ -150,13 +150,11 @@ export function registerMemberRoutes(
   app.get(`${base}/:memberId`, async (request) => {
     const appId = open(request);
     const me = await admit(request, appId, target(request));
-    const visible =
-      me.role === "manager" ? await members.list(me.spaceId) : [me];
     return MemberListSchema.parse({
-      members: visible.map((item) => ({
+      members: (await members.list(me)).map((item) => ({
         memberId: item.id,
         role: item.role,
-        receiving: item.deviceId !== null,
+        receiving: item.receiving,
         requested: item.requested,
         createdAt: item.createdAt,
       })),

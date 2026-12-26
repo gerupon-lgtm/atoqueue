@@ -432,7 +432,13 @@ describe.skipIf(!database)("F-022 linked devices", () => {
     await t.join(t.owner, { device: await t.device("tablet") });
     const id = randomUUID();
     await t.put(t.owner, id);
+    const receiving = async () =>
+      (await t.list(t.owner)).body.members.map(
+        (item: { receiving: boolean }) => item.receiving,
+      );
+    expect(await receiving()).toEqual([true, true]);
     expect((await t.receive(t.owner, null)).status).toBe(200);
+    expect(await receiving()).toEqual([false, true]);
     expect(await t.poll(at("02-10", "08:55"))).toEqual(["tablet"]);
     // Turning it on again uses a new subscription and sends nothing late.
     const again = await t.device("phone-again");
@@ -449,6 +455,13 @@ describe.skipIf(!database)("F-022 linked devices", () => {
       "phone-again",
       "tablet",
     ]);
+    await t.call(
+      "DELETE",
+      `/devices/${again.deviceId}`,
+      undefined,
+      again.deviceSecret,
+    );
+    expect(await receiving()).toEqual([false, true]);
   });
 
   it("P02 only binds a device that proves its own secret", async () => {
