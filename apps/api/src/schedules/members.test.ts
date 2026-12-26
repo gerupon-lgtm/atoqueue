@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import webpush from "web-push";
 import { ApplicationRegistry } from "../applications/registry.js";
@@ -26,6 +26,11 @@ const registry = new ApplicationRegistry(
 const at = (day: string, time = "09:00") =>
   Date.parse(`2027-${day}T${time}:00+09:00`);
 const database = scheduleDatabase();
+const recoveryCode = () =>
+  Array.from(
+    { length: 20 },
+    () => "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[randomInt(32)],
+  ).join("");
 
 interface Member {
   memberId: string;
@@ -145,6 +150,28 @@ describe.skipIf(!database)("F-022 linked devices", () => {
         undefined,
         by.memberSecret,
       );
+    const keep = (by: Member, code: string) =>
+      call(
+        "PUT",
+        `/members/${by.memberId}/recovery-code`,
+        { code },
+        by.memberSecret,
+      );
+    const recovery = (code: string, to?: Device) => ({
+      code,
+      memberId: randomUUID(),
+      memberSecret: randomBytes(32).toString("base64url"),
+      newCode: recoveryCode(),
+      ...(to ? { device: to } : {}),
+    });
+    const recover = async (request: ReturnType<typeof recovery>) => {
+      const { status, code, body } = await call(
+        "POST",
+        "/members/recover",
+        request,
+      );
+      return { status, code, body, member: { ...request, role: "manager" } };
+    };
     const definition = (patch: object = {}) => ({
       revision: 1,
       status: "active",
@@ -219,6 +246,9 @@ describe.skipIf(!database)("F-022 linked devices", () => {
       approve,
       receive,
       leave,
+      keep,
+      recovery,
+      recover,
       definition,
       put,
       read,
@@ -429,6 +459,8 @@ describe.skipIf(!database)("F-022 linked devices", () => {
 
   it("P02 stopping one phone keeps the rules and the other devices", async () => {
     const t = await setup();
+    // The list is ordered by the time of joining.
+    t.jump(at("02-01", "09:01"));
     await t.join(t.owner, { device: await t.device("tablet") });
     const id = randomUUID();
     await t.put(t.owner, id);
@@ -575,6 +607,182 @@ describe.skipIf(!database)("F-022 linked devices", () => {
     expect(await t.poll(at("02-10", "08:55"))).toEqual(["old"]);
     const member = await t.create({ device: old });
     expect((await t.read(member, id)).body.revision).toBe(1);
+  });
+
+  it("P12 one code ends every old device, code and notice at once", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    const kept = await t.keep(t.owner, code);
+    expect(kept.status).toBe(200);
+    expect(kept.body).toEqual({
+      recoveryCodeAt: (await t.list(t.owner)).body.recoveryCodeAt,
+    });
+    const tablet = await t.device("tablet");
+    const receiver = await t.join(t.owner, { device: tablet });
+    const id = randomUUID();
+    await t.put(t.owner, id);
+    const link = (await t.issue(t.owner)).body.code;
+    const preview = await t.call("POST", "/members/recover/preview", { code });
+    expect(preview.body).toEqual({ members: 2, receiving: 2, schedules: 1 });
+    // Looking does not change anything yet.
+    expect((await t.list(t.owner)).status).toBe(200);
+
+    const fresh = await t.device("fresh");
+    const { status, body, member } = await t.recover(t.recovery(code, fresh));
+    expect(status).toBe(201);
+    expect(body).toEqual({
+      role: "manager",
+      recoveryCodeAt: (await t.list(member)).body.recoveryCodeAt,
+    });
+    expect((await t.list(member)).body.members).toMatchObject([
+      { memberId: member.memberId, role: "manager", receiving: true },
+    ]);
+    for (const old of [t.owner, receiver]) {
+      expect((await t.list(old)).code).toBe("MEMBER_UNAUTHORIZED");
+      expect((await t.put(old, id, { revision: 2, base: 1 })).code).toBe(
+        "MEMBER_UNAUTHORIZED",
+      );
+    }
+    expect((await t.call("POST", "/members/accept", { code: link })).code).toBe(
+      "LINK_CODE_INVALID",
+    );
+    // An old device cannot start a second set with its registration either.
+    expect((await t.call("POST", "/members", { device: t.phone })).code).toBe(
+      "DEVICE_UNAUTHORIZED",
+    );
+    expect(await t.poll(at("02-10", "08:55"))).toEqual([]);
+    expect((await t.read(member, id)).code).toBe("SCHEDULE_NOT_FOUND");
+    // Only what is registered again is sent, and only to the new device.
+    await t.put(member, randomUUID());
+    expect(await t.poll(at("03-10", "08:55"))).toEqual(["fresh"]);
+  });
+
+  it("P12 accepts a repeated request after a lost reply, and nothing else", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    const request = t.recovery(code);
+    expect((await t.recover(request)).status).toBe(201);
+    expect((await t.recover(request)).status).toBe(201);
+    expect((await t.list({ ...request, role: "manager" })).status).toBe(200);
+    expect((await t.recover(t.recovery(code))).code).toBe(
+      "RECOVERY_CODE_INVALID",
+    );
+    expect(
+      (await t.recover({ ...request, memberSecret: "x".repeat(43) })).code,
+    ).toBe("RECOVERY_CODE_INVALID");
+    // The new code takes over from the used one.
+    expect((await t.recover(t.recovery(request.newCode))).status).toBe(201);
+    expect((await t.recover(request)).code).toBe("RECOVERY_CODE_INVALID");
+  });
+
+  it("P12 lets only one of two simultaneous recoveries win", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    const results = await Promise.all(
+      [1, 2, 3].map(() => t.recover(t.recovery(code))),
+    );
+    expect(results.map((item) => item.status).sort()).toEqual([201, 404, 404]);
+  });
+
+  it("P12 recovers a group whose last manager is lost, from a receiver", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    const tablet = await t.device("tablet");
+    await t.join(t.owner, { device: tablet });
+    const { member } = await t.recover(t.recovery(code, tablet));
+    await t.put(member, randomUUID());
+    expect(await t.poll(at("02-10", "08:55"))).toEqual(["tablet"]);
+  });
+
+  it("P12 stops a notice that waits for a retry while recovering", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    await t.put(t.owner, randomUUID());
+    t.respond(() => 500);
+    await t.poll(at("02-10", "08:55"));
+    t.respond(() => 201);
+    await t.recover(t.recovery(code));
+    expect(await t.poll(at("02-10", "10:00"))).toEqual([]);
+  });
+
+  it("P12 leaves other groups and applications alone", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    const other = await t.create({ device: await t.device("other") });
+    await t.put(other, randomUUID());
+    expect(
+      (
+        await t.call(
+          "POST",
+          "/members/recover",
+          t.recovery(code),
+          undefined,
+          "second",
+        )
+      ).code,
+    ).toBe("RECOVERY_CODE_INVALID");
+    await t.recover(t.recovery(code));
+    expect(await t.poll(at("02-10", "08:55"))).toEqual(["other"]);
+  });
+
+  it("P12 replaces the code only for a manager and says since when", async () => {
+    const t = await setup();
+    const [first, second] = [recoveryCode(), recoveryCode()];
+    expect((await t.list(t.owner)).body.recoveryCodeAt).toBeNull();
+    await t.keep(t.owner, first);
+    t.jump(at("02-02"));
+    await t.keep(t.owner, second);
+    expect((await t.list(t.owner)).body.recoveryCodeAt).toBe(
+      new Date(at("02-02")).toISOString(),
+    );
+    const receiver = await t.join(t.owner);
+    expect((await t.keep(receiver, first)).code).toBe("MANAGER_REQUIRED");
+    expect((await t.list(receiver)).body.recoveryCodeAt).toBeNull();
+    expect((await t.recover(t.recovery(first))).code).toBe(
+      "RECOVERY_CODE_INVALID",
+    );
+    expect((await t.keep(t.owner, "12345678")).status).toBe(400);
+  });
+
+  it("P12 ends the code together with the group", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    await t.leave(t.owner);
+    expect((await t.recover(t.recovery(code))).code).toBe(
+      "RECOVERY_CODE_INVALID",
+    );
+  });
+
+  it("P12 limits tries, and never stores or logs a recovery code", async () => {
+    const t = await setup();
+    const code = recoveryCode();
+    await t.keep(t.owner, code);
+    const request = t.recovery(code);
+    await t.recover(request);
+    const rows = JSON.stringify([
+      (await database!.pool.query("SELECT * FROM notification_members")).rows,
+      (await database!.pool.query("SELECT * FROM notification_recovery_codes"))
+        .rows,
+    ]);
+    for (const secret of [code, request.newCode, request.memberSecret])
+      expect(rows + t.logs.join("")).not.toContain(secret);
+    const statuses = [];
+    for (let index = 0; index < 12; index += 1)
+      statuses.push(
+        (
+          await t.call("POST", "/members/recover/preview", {
+            code: recoveryCode(),
+          })
+        ).status,
+      );
+    expect(statuses[0]).toBe(404);
+    expect(statuses.at(-1)).toBe(429);
   });
 
   it("P15 stores and logs no code, number, secret or private field", async () => {

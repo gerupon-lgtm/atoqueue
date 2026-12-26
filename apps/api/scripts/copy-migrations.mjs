@@ -10,6 +10,7 @@ const migrations = [
   "004_notification_platform.sql",
   "005_notification_schedules.sql",
   "006_notification_members.sql",
+  "007_notification_recovery.sql",
 ];
 const destinationDirectory = resolve(packageRoot, "dist/db/migrations");
 

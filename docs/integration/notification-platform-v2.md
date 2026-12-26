@@ -323,6 +323,20 @@ Pushの`reminderId`には規則IDが入る。同じ種類で予定時刻が同�
 
 7.7の`deviceId`の代わりに`memberId`を使い、変更には見ていた版を`base`として添える。別の端末が先に変えていれば`409 STALE_REVISION`になるので、`GET …?memberId=`で得た`definition`に自分の変更を重ね、より大きい版で送り直す。
 
+### 7.9 すべての端末を失ったときの復旧（許可したアプリだけ）
+
+復旧用コードは端末側で作る20文字（I・L・O・Uを除く英大文字と数字、100ビットの乱数）で、サーバーは照合値だけを保存する。利用者が端末とは別に保管する。契約などの業務データを読む権限はない。
+
+| 操作 | 要求 | 結果 |
+| --- | --- | --- |
+| 登録・作り直し（管理） | `PUT /members/{memberId}/recovery-code` `{"code"}` | 前のコードは無効。応答と一覧の`recoveryCodeAt`に登録日時が入る（受信だけの端末には`null`） |
+| 影響の確認 | `POST /members/recover/preview` `{"code"}` | `members`、`receiving`、`schedules`の数。何も変更しない |
+| 復旧 | `POST /members/recover` `{"code","memberId","memberSecret","newCode","device"}`（`device`は省略可） | 古い集まりの端末・受信・1件予約・連携コード・規則・復旧用コードをすべて無効にし、この端末だけの集まりを始める。応答は`role`と`recoveryCodeAt` |
+
+`memberId`（UUID）、`memberSecret`（32バイトの乱数のbase64url）、`newCode`は、送る前に端末で作って保存する。応答を受け取れなかったときは同じ内容で送り直す。復旧済みなら同じ結果になる。違うコード、使用済みのコードは`404 RECOVERY_CODE_INVALID`。
+
+規則は引き継がない。アプリは、利用者が台帳を確認した後に新しい`scheduleId`で登録し直す。
+
 ## 8. Push payload仕様
 
 ```ts

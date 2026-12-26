@@ -423,10 +423,11 @@ v2では既存`notification_type`へ許可済みnotificationKeyを格納し、�
 | `last_fire_at`, `next_at` | 各端末への配送に渡した最新の予定、次の予定 |
 | `claim_id`, `claimed_at`, `attempt_count`, `retry_at`, `last_error_code` | mvp-1.39.0だけが使う。以降は`notification_deliveries`へ移した |
 
-### 5.6 notification_members / notification_link_codes / notification_deliveries（F-022）
+### 5.6 notification_members / notification_link_codes / notification_recovery_codes / notification_deliveries（F-022）
 
 - `notification_members`：連携した端末。無作為な番号、集まりの番号、役割（`manager`/`receiver`）、秘密のハッシュ、受信に使う端末（なしも可）、承認待ちの確認番号。端末の名前は持たない。
 - `notification_link_codes`：集まりごとに1つの使い切りコード。原文は保存せず照合値と期限（10分）だけを持ち、使用時に行を消す。
+- `notification_recovery_codes`：集まりごとに1つの復旧用コードの照合値と登録日時。原文は保存しない。期限はなく、作り直し・使用・集まりの終了で無効になる。
 - `notification_deliveries`：規則と受信端末ごとの配送待ち。送信の成功、断念、不要の判定で行を消す。`claim_id`は送信中の印で、15分を超えたら解放する。一時失敗は5・15・60分後に再試行し、4回失敗したらその回だけ諦める。新しい予定が来たら古い予定の再試行を置き換える。
 
 ## 6. バックアップ形式

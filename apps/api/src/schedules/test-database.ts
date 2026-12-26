@@ -31,7 +31,7 @@ export function scheduleDatabase() {
     open: async () => {
       await pool.query("TRUNCATE device_subscriptions CASCADE");
       await pool.query(
-        "TRUNCATE notification_members, notification_link_codes, notification_schedules CASCADE",
+        "TRUNCATE notification_members, notification_link_codes, notification_recovery_codes, notification_schedules CASCADE",
       );
       return {
         devices: new PgDeviceRepository(pool),

@@ -225,9 +225,156 @@ export class PgMemberRepository {
           "DELETE FROM notification_link_codes WHERE space_id=$1",
           [target.space_id],
         );
+        await client.query(
+          "DELETE FROM notification_recovery_codes WHERE space_id=$1",
+          [target.space_id],
+        );
       }
       return "done";
     });
+  }
+
+  /** Replaces the previous code; only the hash is ever stored. */
+  async setRecoveryCode(input: {
+    memberId: string;
+    codeHash: string;
+    now: string;
+  }): Promise<boolean> {
+    return transaction(this.pool, async (client) => {
+      const manager = await this.lockManager(client, input.memberId);
+      if (!manager) return false;
+      await this.saveRecoveryCode(client, { ...manager, ...input });
+      return true;
+    });
+  }
+
+  async recoveryCodeAt(spaceId: string): Promise<string | null> {
+    const result = await this.pool.query<{ created_at: string }>(
+      "SELECT created_at FROM notification_recovery_codes WHERE space_id=$1",
+      [spaceId],
+    );
+    return result.rows[0]?.created_at ?? null;
+  }
+
+  /** What a recovery would end, without ending it. */
+  async previewRecovery(appId: string, codeHash: string) {
+    const result = await this.pool.query<{
+      members: number;
+      receiving: number;
+      schedules: number;
+    }>(
+      `SELECT
+         (SELECT count(*)::int FROM notification_members member WHERE member.space_id=code.space_id) AS members,
+         (SELECT count(*)::int FROM notification_members member
+          JOIN device_subscriptions device ON device.device_id=member.device_id
+          WHERE member.space_id=code.space_id AND device.status='active') AS receiving,
+         (SELECT count(*)::int FROM notification_schedules schedule
+          WHERE schedule.space_id=code.space_id AND schedule.status='active') AS schedules
+       FROM notification_recovery_codes code WHERE code.app_id=$1 AND code.code_hash=$2`,
+      [appId, codeHash],
+    );
+    return result.rows[0];
+  }
+
+  /**
+   * Ends the old group as a whole and starts an empty one with one manager.
+   * The old schedules are deleted, not moved: their contents are only known
+   * to the ledger, which registers them again once its owner has checked it.
+   */
+  async recover(
+    input: NewMember & { spaceId: string; codeHash: string; newHash: string },
+  ): Promise<MemberRecord | undefined> {
+    return transaction(this.pool, async (client) => {
+      const code = await client.query<{ space_id: string }>(
+        "SELECT space_id FROM notification_recovery_codes WHERE app_id=$1 AND code_hash=$2",
+        [input.appId, input.codeHash],
+      );
+      const old = code.rows[0]?.space_id;
+      if (!old) return undefined;
+      // Waits for changes under way; later ones find no member any more.
+      await client.query(
+        "SELECT 1 FROM notification_members WHERE space_id=$1 ORDER BY id FOR UPDATE",
+        [old],
+      );
+      const used = await client.query(
+        "DELETE FROM notification_recovery_codes WHERE space_id=$1 AND code_hash=$2",
+        [old, input.codeHash],
+      );
+      if (!used.rowCount) return undefined;
+      // The link code goes first, so that nobody can still join afterwards.
+      await client.query(
+        "DELETE FROM notification_link_codes WHERE space_id=$1",
+        [old],
+      );
+      const members = await client.query<{ device_id: string | null }>(
+        "DELETE FROM notification_members WHERE space_id=$1 RETURNING device_id",
+        [old],
+      );
+      const devices = members.rows
+        .map((row) => row.device_id)
+        .filter((id) => id !== null && id !== input.deviceId);
+      await client.query(
+        "UPDATE device_subscriptions SET status='disabled', updated_at=$1 WHERE device_id=ANY($2::text[])",
+        [input.now, devices],
+      );
+      await client.query(
+        "UPDATE reminder_jobs SET status='cancelled', updated_at=$1 WHERE device_id=ANY($2::text[]) AND status IN ('pending','claimed')",
+        [input.now, devices],
+      );
+      await client.query(
+        "DELETE FROM notification_schedules WHERE space_id=$1",
+        [old],
+      );
+      await this.release(client, input.deviceId);
+      const created = await client.query<MemberRow>(
+        `INSERT INTO notification_members (id, app_id, space_id, role, secret_hash, device_id, created_at, updated_at)
+         VALUES ($1,$2,$3,'manager',$4,$5,$6,$6) RETURNING *`,
+        [
+          input.id,
+          input.appId,
+          input.spaceId,
+          input.secretHash,
+          input.deviceId,
+          input.now,
+        ],
+      );
+      await this.saveRecoveryCode(client, {
+        spaceId: input.spaceId,
+        appId: input.appId,
+        codeHash: input.newHash,
+        now: input.now,
+      });
+      return fromRow(created.rows[0]!);
+    });
+  }
+
+  /** The member made by the same recovery before its reply was lost. */
+  async findRecovered(
+    appId: string,
+    id: string,
+    newHash: string,
+  ): Promise<MemberRecord | undefined> {
+    const result = await this.pool.query<MemberRow>(
+      `SELECT member.* FROM notification_members member
+       JOIN notification_recovery_codes code ON code.space_id=member.space_id
+       WHERE member.id=$1 AND member.app_id=$2 AND code.code_hash=$3`,
+      [id, appId, newHash],
+    );
+    return result.rows[0] && fromRow(result.rows[0]);
+  }
+
+  private async saveRecoveryCode(
+    client: PoolClient,
+    input: { spaceId: string; appId: string; codeHash: string; now: string },
+  ) {
+    await client.query(
+      `INSERT INTO notification_recovery_codes (space_id, app_id, code_hash, created_at)
+       VALUES ($1,$2,$3,$4) ON CONFLICT (space_id) DO UPDATE
+       SET code_hash=EXCLUDED.code_hash,
+         created_at=CASE WHEN notification_recovery_codes.code_hash=EXCLUDED.code_hash
+           THEN notification_recovery_codes.created_at ELSE EXCLUDED.created_at END`,
+      [input.spaceId, input.appId, input.codeHash, input.now],
+    );
   }
 
   private async lockManager(client: PoolClient, id: string) {

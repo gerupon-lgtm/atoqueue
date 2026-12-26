@@ -21,6 +21,7 @@ export const ErrorCodeSchema = z.enum([
   "LINK_CODE_INVALID",
   "CHECK_NUMBER_MISMATCH",
   "LAST_MANAGER",
+  "RECOVERY_CODE_INVALID",
 ]);
 
 export const ErrorDetailSchema = z

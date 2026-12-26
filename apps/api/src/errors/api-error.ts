@@ -18,7 +18,8 @@ export type ErrorCode =
   | "MANAGER_REQUIRED"
   | "LINK_CODE_INVALID"
   | "CHECK_NUMBER_MISMATCH"
-  | "LAST_MANAGER";
+  | "LAST_MANAGER"
+  | "RECOVERY_CODE_INVALID";
 
 export class ApiError extends Error {
   constructor(

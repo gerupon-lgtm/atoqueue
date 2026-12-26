@@ -76,6 +76,7 @@ sudo systemd-run --wait --collect --pipe --quiet \
 - migration 005は表`notification_schedules`の追加だけを行う。配備前に[DB復旧手順](notification-db-recovery.md)の手動バックアップを取る。
 - 配備後、`NOTIFICATION_SCHEDULE_APPS`が空の間は規則の受付も配送も行わない。既存アプリの通知を確認してから対象アプリを加え、再起動する。
 - migration 006は端末の連携と配送待ちの表を追加し、`notification_schedules`に`space_id`を足して`device_id`を空でもよい列にする。登録済みの規則は1台だけの集まりへ移す。mvp-1.39.0へ戻すと、各規則は作成した端末だけに届き、連携と役割は使われない。
+- migration 007は表`notification_recovery_codes`の追加だけを行う。旧版へ戻しても残り、使われない。
 - 対象から外すと受付と配送が止まり、保存済みの規則は残る。`NOTIFICATION_PAUSED_APPS`で止めた場合は、回答と変更だけを受け付ける。どちらも戻したときに、過ぎた回は1回にまとめて送る。
 - この機能を知らない旧版へ戻すと、規則は残るが配送されない。既存の予約には影響しない。
 - 祝日は`apps/api/src/schedules/calendar.ts`に2027年末まで登録している。内閣府の公表後に翌年分を追加する。

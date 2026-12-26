@@ -34,6 +34,8 @@ describe("initial migration", () => {
       "idx_notification_link_codes_hash",
       "notification_deliveries",
       "idx_notification_schedules_space",
+      "notification_recovery_codes",
+      "idx_notification_recovery_codes_hash",
     ]));
   });
 });

@@ -9,6 +9,10 @@ import {
   ManagementRequestResponseSchema,
   MemberCredentialSchema,
   MemberListSchema,
+  PreviewRecoveryRequestSchema,
+  PutRecoveryCodeRequestSchema,
+  RecoverRequestSchema,
+  RecoveryPreviewSchema,
   SetReceivingRequestSchema,
   SetRoleRequestSchema,
   type MemberDevice,
@@ -45,6 +49,12 @@ export async function authenticateMember(
     );
   return member;
 }
+const recoveryRefused = () =>
+  new ApiError(
+    404,
+    "RECOVERY_CODE_INVALID",
+    "The recovery code is wrong or no longer valid.",
+  );
 export const managerRequired = () =>
   new ApiError(403, "MANAGER_REQUIRED", "Management approval is required.");
 
@@ -147,10 +157,60 @@ export function registerMemberRoutes(
     return reply.code(201).send(answer(member, memberSecret));
   });
 
+  app.post(`${base}/recover/preview`, async (request) => {
+    const appId = open(request);
+    const { code } = parse(PreviewRecoveryRequestSchema, request.body);
+    limiter.consumeLink(appId, "recover", request.ip);
+    const preview = await members.previewRecovery(appId, hashCode(appId, code));
+    if (!preview) throw recoveryRefused();
+    return RecoveryPreviewSchema.parse(preview);
+  });
+
+  app.post(`${base}/recover`, async (request, reply) => {
+    const appId = open(request);
+    const input = parse(RecoverRequestSchema, request.body);
+    const { code, memberId: id, memberSecret, newCode, device } = input;
+    limiter.consumeLink(appId, "recover", request.ip);
+    const newHash = hashCode(appId, newCode);
+    const recovered = await members.recover({
+      id,
+      spaceId: randomUUID(),
+      appId,
+      secretHash: await argon2.hash(memberSecret, { type: argon2.argon2id }),
+      deviceId: await proveDevice(appId, device),
+      codeHash: hashCode(appId, code),
+      newHash,
+      now: now(),
+    });
+    const member =
+      recovered ?? (await members.findRecovered(appId, id, newHash));
+    if (!member || !(await argon2.verify(member.secretHash, memberSecret)))
+      throw recoveryRefused();
+    return reply.code(201).send({
+      role: member.role,
+      recoveryCodeAt: await members.recoveryCodeAt(member.spaceId),
+    });
+  });
+
+  app.put(`${base}/:memberId/recovery-code`, async (request) => {
+    const appId = open(request);
+    const { code } = parse(PutRecoveryCodeRequestSchema, request.body);
+    const me = await admit(request, appId, target(request));
+    const saved = await members.setRecoveryCode({
+      memberId: me.id,
+      codeHash: hashCode(appId, code),
+      now: now(),
+    });
+    if (!saved) throw managerRequired();
+    return { recoveryCodeAt: await members.recoveryCodeAt(me.spaceId) };
+  });
+
   app.get(`${base}/:memberId`, async (request) => {
     const appId = open(request);
     const me = await admit(request, appId, target(request));
     return MemberListSchema.parse({
+      recoveryCodeAt:
+        me.role === "manager" ? await members.recoveryCodeAt(me.spaceId) : null,
       members: (await members.list(me)).map((item) => ({
         memberId: item.id,
         role: item.role,

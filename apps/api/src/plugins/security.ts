@@ -12,7 +12,7 @@ export interface DeviceRateLimiter {
 
 export interface LinkRateLimiter extends DeviceRateLimiter {
   /** Codes are short, so tries are limited per address and per application. */
-  consumeLink(appId: string, action: "create" | "accept", ip: string): void;
+  consumeLink(appId: string, action: "create" | "accept" | "recover", ip: string): void;
 }
 
 export function installSecurity(app: FastifyInstance, allowedOrigin: string, applications?: ApplicationRegistry, v2Enabled = false): LinkRateLimiter {
