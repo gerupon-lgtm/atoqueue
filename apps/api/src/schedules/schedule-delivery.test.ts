@@ -1,25 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { PutScheduleRequestSchema } from "@atoqueue/contracts";
-import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ScheduleDefinitionSchema } from "@atoqueue/contracts";
+import { describe, expect, it } from "vitest";
 import webpush from "web-push";
 import { ApplicationRegistry } from "../applications/registry.js";
-import { applyInitialMigration } from "../db/migrate.js";
-import {
-  InMemoryDeviceRepository,
-  PgDeviceRepository,
-  type DeviceRepository,
-} from "../devices/device-repository.js";
 import { buildApp } from "../server.js";
 import { ScheduleDispatcher } from "./schedule-dispatcher.js";
-import {
-  MAX_ACTIVE_SCHEDULES,
-  InMemoryScheduleRepository,
-  PgScheduleRepository,
-  type ScheduleRepository,
-} from "./schedule-repository.js";
+import { MAX_ACTIVE_SCHEDULES } from "./schedule-repository.js";
+import { scheduleDatabase } from "./test-database.js";
 
-const databaseUrl = process.env.ATOQUEUE_TEST_DATABASE_URL;
 const keys = webpush.generateVAPIDKeys();
 const entry = (appId: string) => ({
   appId,
@@ -38,56 +26,11 @@ const at = (day: string, time = "09:00") =>
 const jst = (iso: string | null) =>
   iso && new Date(Date.parse(iso) + 9 * 3_600_000).toISOString().slice(5, 16);
 
-const stores: [string, () => Promise<Stores>][] = [
-  [
-    "memory",
-    async () => {
-      const devices = new InMemoryDeviceRepository();
-      return { devices, schedules: new InMemoryScheduleRepository(devices) };
-    },
-  ],
-];
-interface Stores {
-  devices: DeviceRepository;
-  schedules: ScheduleRepository;
-}
-let pool: Pool | undefined;
-const schema = `schedules_${randomUUID().replaceAll("-", "")}`;
-if (databaseUrl) {
-  if (!["127.0.0.1", "localhost"].includes(new URL(databaseUrl).hostname))
-    throw new Error("Only a local test database is allowed.");
-  stores.push([
-    "PostgreSQL",
-    async () => {
-      await pool!.query(
-        "TRUNCATE device_subscriptions, notification_schedules CASCADE",
-      );
-      return {
-        devices: new PgDeviceRepository(pool!),
-        schedules: new PgScheduleRepository(pool!),
-      };
-    },
-  ]);
-  beforeAll(async () => {
-    const admin = new Pool({ connectionString: databaseUrl });
-    await admin.query(`CREATE SCHEMA ${schema}`);
-    await admin.end();
-    pool = new Pool({
-      connectionString: databaseUrl,
-      options: `-c search_path=${schema}`,
-    });
-    await applyInitialMigration(pool);
-    await applyInitialMigration(pool);
-  });
-  afterAll(async () => {
-    await pool!.query(`DROP SCHEMA ${schema} CASCADE`);
-    await pool!.end();
-  });
-}
+const database = scheduleDatabase();
 
-describe.each(stores)("F-022 schedules on %s", (_, open) => {
+describe.skipIf(!database)("F-022 schedules on PostgreSQL", () => {
   async function setup(start = at("02-01")) {
-    const { devices, schedules } = await open();
+    const { devices, schedules, members } = await database!.open();
     let clock = start;
     const build = (pausedApps: string[]) =>
       buildApp({
@@ -95,7 +38,7 @@ describe.each(stores)("F-022 schedules on %s", (_, open) => {
         applications: registry(pausedApps),
         v2Enabled: true,
         repository: devices,
-        scheduleRepository: schedules,
+        scheduling: { schedules, members },
         now: () => new Date(clock).toISOString(),
       });
     let app = build([]);
@@ -197,14 +140,14 @@ describe.each(stores)("F-022 schedules on %s", (_, open) => {
     };
     /** Skips the per-device request limit, which is not under test. */
     const store = (id: string = randomUUID()) => {
-      const { deviceId, revision, ...definition } =
-        PutScheduleRequestSchema.parse(deadline());
+      const { deviceId, revision, ...definition } = deadline();
       return schedules.put({
         id,
         appId: "ledger",
-        deviceId,
+        spaceId: deviceId,
+        memberId: deviceId,
         revision,
-        definition,
+        definition: ScheduleDefinitionSchema.parse(definition),
         now: new Date(clock).toISOString(),
       });
     };
@@ -468,7 +411,8 @@ describe.each(stores)("F-022 schedules on %s", (_, open) => {
 
   it("P13 delivers 101 schedules due at the same minute exactly once", async () => {
     const t = await setup(at("02-16", "08:55"));
-    for (let index = 0; index < 101; index += 1) await t.store();
+    await t.put(randomUUID(), t.deadline());
+    for (let index = 0; index < 100; index += 1) await t.store();
     await Promise.all([
       t.dispatcher().dispatchDue(),
       t.dispatcher().dispatchDue(),
@@ -544,15 +488,16 @@ describe.each(stores)("F-022 schedules on %s", (_, open) => {
     await t.run(at("02-16", "09:30"));
     finish(503);
     await first;
+    await t.run(at("02-16", "12:00"));
+    expect(t.sent).toHaveLength(1);
     const stored = await t.schedules.find(t.device.deviceId, id);
-    expect(stored).toMatchObject({ attemptCount: 0, retryAt: null });
     expect(jst(stored!.nextAt)).toBe("02-19T09:00");
   });
 
   it("P13 limits active schedules but always allows stopping one", async () => {
     const t = await setup();
     const first = randomUUID();
-    await t.store(first);
+    await t.put(first, t.deadline());
     for (let index = 1; index < MAX_ACTIVE_SCHEDULES; index += 1)
       await t.store();
     expect((await t.store()).kind).toBe("too_many");

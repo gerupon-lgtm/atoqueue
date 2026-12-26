@@ -1,7 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  ApplicationIdSchema,
   PutScheduleRequestSchema,
   ScheduleResponseSchema,
 } from "@atoqueue/contracts";
@@ -11,21 +10,15 @@ import type { DeviceRepository } from "../devices/device-repository.js";
 import { ApiError } from "../errors/api-error.js";
 import type { DeviceRateLimiter } from "../plugins/security.js";
 import { HOLIDAYS_THROUGH } from "./calendar.js";
-import type { ScheduleRepository } from "./schedule-repository.js";
+import type { MemberRecord, PgMemberRepository } from "./member-repository.js";
+import { authenticateMember, managerRequired } from "./member-routes.js";
+import { bearer, openApplication, parse } from "./route-support.js";
+import type { PgScheduleRepository } from "./schedule-repository.js";
 import type { ScheduleRecord } from "./schedule-state.js";
 
 const path = "/v2/apps/:appId/schedules/:scheduleId";
-const paramsSchema = z
-  .object({ appId: ApplicationIdSchema, scheduleId: z.string().uuid() })
-  .strict();
-const invalid = () =>
-  new ApiError(400, "INVALID_REQUEST", "Request validation failed.");
-function parse<T>(schema: z.ZodType<T>, input: unknown): T {
-  const result = schema.safeParse(input);
-  if (!result.success) throw invalid();
-  return result.data;
-}
-const respond = (record: ScheduleRecord) =>
+const uuid = z.string().uuid();
+const respond = (record: ScheduleRecord, withDefinition = false) =>
   ScheduleResponseSchema.parse({
     appId: record.appId,
     scheduleId: record.id,
@@ -34,35 +27,58 @@ const respond = (record: ScheduleRecord) =>
     nextAt: record.nextAt,
     holidaysThrough: HOLIDAYS_THROUGH,
     updatedAt: record.updatedAt,
+    ...(withDefinition ? { definition: record.definition } : {}),
   });
 
 export function registerScheduleRoutes(
   app: FastifyInstance,
   registry: ApplicationRegistry,
   devices: DeviceRepository,
-  schedules: ScheduleRepository,
+  members: PgMemberRepository,
+  schedules: PgScheduleRepository,
   now: () => string,
   limiter: DeviceRateLimiter,
 ): void {
-  const open = (request: FastifyRequest) => {
-    const params = parse(paramsSchema, request.params);
-    if (!registry.schedulesEnabled(params.appId))
-      throw new ApiError(404, "APP_NOT_FOUND", "Application not found.");
-    return params;
-  };
+  const open = (request: FastifyRequest) => ({
+    appId: openApplication(registry, request.params),
+    scheduleId: parse(
+      uuid,
+      (request.params as { scheduleId?: string }).scheduleId,
+    ),
+  });
   const admit = async (
     request: FastifyRequest,
     appId: string,
-    deviceId: string,
-  ) => {
-    const [scheme, secret] = (request.headers.authorization ?? "").split(" ");
+    by: { memberId: string } | { deviceId: string },
+  ): Promise<MemberRecord> => {
+    if ("memberId" in by) {
+      const member = await authenticateMember(
+        members,
+        appId,
+        by.memberId,
+        bearer(request),
+      );
+      limiter.consumeDevice(`${appId}:member:${by.memberId}`);
+      return member;
+    }
+    const { deviceId } = by;
     await authenticateDevice(
       devices,
       { appId, protocolVersion: 2 },
       deviceId,
-      scheme === "Bearer" ? secret : undefined,
+      bearer(request),
     );
     limiter.consumeDevice(`${appId}:${deviceId}`);
+    // A page from before linking: its device becomes a group of its own.
+    return members.createOrAdopt({
+      id: deviceId,
+      spaceId: deviceId,
+      appId,
+      secretHash: (await devices.findByDeviceId(deviceId))!.secretHash,
+      deviceId,
+      rotateSecret: false,
+      now: now(),
+    });
   };
   const missing = () =>
     new ApiError(404, "SCHEDULE_NOT_FOUND", "Schedule not found.");
@@ -70,25 +86,46 @@ export function registerScheduleRoutes(
   app.put(path, async (request, reply) => {
     const { appId, scheduleId } = open(request);
     parse(z.object({}).strict(), request.query);
-    const { deviceId, revision, ...definition } = parse(
-      PutScheduleRequestSchema,
-      request.body,
-    );
+    const body = parse(PutScheduleRequestSchema, request.body);
+    const { revision, base, by, definition } =
+      "memberId" in body
+        ? (({ memberId, revision, base, ...definition }) => ({
+            by: { memberId },
+            revision,
+            base,
+            definition,
+          }))(body)
+        : (({ deviceId, revision, ...definition }) => ({
+            by: { deviceId },
+            revision,
+            base: undefined,
+            definition,
+          }))(body);
     const application = registry.get(appId)!;
     if (
       !application.notificationKeys.includes(definition.notificationKey) ||
       !application.routeKeys.includes(definition.routeKey)
     )
-      throw invalid();
-    await admit(request, appId, deviceId);
+      throw new ApiError(400, "INVALID_REQUEST", "Request validation failed.");
+    const member = await admit(request, appId, by);
     const result = await schedules.put(
-      { id: scheduleId, appId, deviceId, revision, definition, now: now() },
+      {
+        id: scheduleId,
+        appId,
+        spaceId: member.spaceId,
+        memberId: member.id,
+        revision,
+        base,
+        definition,
+        now: now(),
+      },
       !registry.isPaused(appId),
     );
     if ("record" in result)
       return reply
         .code(result.kind === "created" ? 201 : 200)
         .send(respond(result.record));
+    if (result.kind === "not_manager") throw managerRequired();
     if (result.kind === "stale")
       throw new ApiError(409, "STALE_REVISION", "A newer revision is stored.");
     if (result.kind === "creation_refused")
@@ -106,13 +143,17 @@ export function registerScheduleRoutes(
 
   app.get(path, async (request) => {
     const { appId, scheduleId } = open(request);
-    const { deviceId } = parse(
-      z.object({ deviceId: z.string().uuid() }).strict(),
+    const by = parse(
+      z.union([
+        z.object({ memberId: uuid }).strict(),
+        z.object({ deviceId: uuid }).strict(),
+      ]),
       request.query,
     );
-    await admit(request, appId, deviceId);
-    const record = await schedules.find(deviceId, scheduleId);
+    const member = await admit(request, appId, by);
+    if (member.role !== "manager") throw managerRequired();
+    const record = await schedules.find(member.spaceId, scheduleId);
     if (!record) throw missing();
-    return respond(record);
+    return respond(record, "memberId" in by);
   });
 }

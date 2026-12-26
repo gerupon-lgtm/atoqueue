@@ -7,19 +7,14 @@ const RETRY_MINUTES = [5, 15, 60] as const;
 export interface ScheduleRecord {
   id: string;
   appId: string;
-  deviceId: string;
+  spaceId: string;
   revision: number;
   definition: ScheduleDefinition;
   /** Nothing planned at or before this moment is sent any more. */
   floorAt: string;
-  /** The newest planned moment already sent or given up. */
+  /** The newest planned moment already handed to the receiving devices. */
   lastFireAt: string | null;
   nextAt: string | null;
-  claimId: string | null;
-  claimedAt: string | null;
-  attemptCount: number;
-  retryAt: string | null;
-  lastErrorCode: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -27,8 +22,11 @@ export interface ScheduleRecord {
 export interface PutScheduleInput {
   id: string;
   appId: string;
-  deviceId: string;
+  spaceId: string;
+  memberId: string;
   revision: number;
+  /** The stored revision this change was made on; absent in old clients. */
+  base?: number | undefined;
   definition: ScheduleDefinition;
   now: string;
 }
@@ -45,22 +43,19 @@ const replan = (record: ScheduleRecord): ScheduleRecord => ({
   nextAt: iso(nextFire(record.definition, handledUntil(record))),
 });
 
-export function createSchedule(input: PutScheduleInput): ScheduleRecord {
-  const { now, ...rest } = input;
-  return replan({
-    ...rest,
-    floorAt: now,
+export const createSchedule = (input: PutScheduleInput): ScheduleRecord =>
+  replan({
+    id: input.id,
+    appId: input.appId,
+    spaceId: input.spaceId,
+    revision: input.revision,
+    definition: input.definition,
+    floorAt: input.now,
     lastFireAt: null,
     nextAt: null,
-    claimId: null,
-    claimedAt: null,
-    attemptCount: 0,
-    retryAt: null,
-    lastErrorCode: null,
-    createdAt: now,
-    updatedAt: now,
+    createdAt: input.now,
+    updatedAt: input.now,
   });
-}
 
 /** Only answers were added, so a notice still waiting to be sent stays due. */
 function onlyAnswered(before: ScheduleDefinition, after: ScheduleDefinition) {
@@ -71,10 +66,7 @@ function onlyAnswered(before: ScheduleDefinition, after: ScheduleDefinition) {
   );
 }
 
-/**
- * The newest revision wins whatever the arrival order. A delivery in flight
- * keeps its claim, so the same occurrence cannot be selected a second time.
- */
+/** The newest revision wins, but never over a change its author had not seen. */
 export function replaceSchedule(
   current: ScheduleRecord,
   input: PutScheduleInput,
@@ -84,6 +76,8 @@ export function replaceSchedule(
     return isDeepStrictEqual(input.definition, current.definition)
       ? "replay"
       : "stale";
+  if (input.base !== undefined && input.base !== current.revision)
+    return "stale";
   return replan({
     ...current,
     revision: input.revision,
@@ -91,51 +85,33 @@ export function replaceSchedule(
     floorAt: onlyAnswered(current.definition, input.definition)
       ? current.floorAt
       : input.now,
-    attemptCount: 0,
-    retryAt: null,
     updatedAt: input.now,
   });
 }
 
-/** What the current definition wants sent now, whatever was selected before. */
-export const dueFire = (record: ScheduleRecord, dueBefore: string) =>
-  iso(
+/** Takes the newest due moment; everything missed before it is merged. */
+export function takeFire(record: ScheduleRecord, dueBefore: string) {
+  const fireAt = iso(
     latestFire(record.definition, handledUntil(record), Date.parse(dueBefore)),
   );
-
-export const releaseClaim = (record: ScheduleRecord): ScheduleRecord =>
-  replan({ ...record, claimId: null, claimedAt: null });
-
-export function recordSent(
-  record: ScheduleRecord,
-  fireAt: string,
-  now: string,
-  errorCode: string | null = null,
-): ScheduleRecord {
-  return releaseClaim({
-    ...record,
-    lastFireAt: fireAt,
-    attemptCount: 0,
-    retryAt: null,
-    lastErrorCode: errorCode,
-    updatedAt: now,
-  });
+  return {
+    fireAt,
+    record: replan(
+      fireAt === null ? record : { ...record, lastFireAt: fireAt },
+    ),
+  };
 }
 
-/** After the last retry only this occurrence is given up. */
-export function recordFailure(
-  record: ScheduleRecord,
-  fireAt: string,
-  now: string,
-  errorCode: string,
-): ScheduleRecord {
-  const minutes = RETRY_MINUTES[record.attemptCount];
-  if (minutes === undefined) return recordSent(record, fireAt, now, errorCode);
-  return releaseClaim({
-    ...record,
-    attemptCount: record.attemptCount + 1,
-    retryAt: new Date(Date.parse(now) + minutes * 60_000).toISOString(),
-    lastErrorCode: errorCode,
-    updatedAt: now,
-  });
+/** Whether a moment handed out earlier is still wanted by today's definition. */
+export function stillWanted(definition: ScheduleDefinition, fireAt: string) {
+  const fire = Date.parse(fireAt);
+  return latestFire(definition, fire - 1, fire) === fire;
+}
+
+/** Null after the last retry: only this one delivery is given up. */
+export function retryAfter(attemptCount: number, now: string): string | null {
+  const minutes = RETRY_MINUTES[attemptCount];
+  return minutes === undefined
+    ? null
+    : new Date(Date.parse(now) + minutes * 60_000).toISOString();
 }

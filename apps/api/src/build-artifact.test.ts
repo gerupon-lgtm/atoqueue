@@ -30,13 +30,14 @@ describe("production API build", () => {
     const { applyInitialMigration } = await import(compiledMigrationModule);
     const executed: string[] = [];
     await applyInitialMigration({ query: async (sql: string) => { executed.push(sql); } } as never);
-    expect(executed).toHaveLength(5);
+    expect(executed).toHaveLength(6);
     expect(executed[0]).toContain("CREATE TABLE IF NOT EXISTS device_subscriptions");
     expect(executed[1]).toContain("repeat_cadence");
     expect(executed[2]).toContain("daily");
     expect(executed[3]).toContain("protocol_version");
     expect(executed[3]).toContain("repeat_anchor_at");
     expect(executed[4]).toContain("notification_schedules");
+    expect(executed[5]).toContain("notification_members");
   }, 45_000);
 
   it("can import the compiled production startup without resolving workspace TypeScript source", () => {

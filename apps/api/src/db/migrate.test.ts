@@ -28,6 +28,12 @@ describe("initial migration", () => {
       "notification_schedules",
       "idx_notification_schedules_due",
       "idx_notification_schedules_device",
+      "notification_members",
+      "idx_notification_members_space",
+      "notification_link_codes",
+      "idx_notification_link_codes_hash",
+      "notification_deliveries",
+      "idx_notification_schedules_space",
     ]));
   });
 });

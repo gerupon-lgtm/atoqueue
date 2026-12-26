@@ -64,10 +64,19 @@ export const ScheduleDefinitionSchema = z
   })
   .strict();
 
-export const PutScheduleRequestSchema = ScheduleDefinitionSchema.extend({
-  deviceId: z.string().uuid(),
-  revision: z.number().int().min(1).max(2_147_483_647),
-}).strict();
+const revision = z.number().int().min(1).max(2_147_483_647);
+/** `deviceId` alone is the form used before devices could be linked. */
+export const PutScheduleRequestSchema = z.union([
+  ScheduleDefinitionSchema.extend({
+    memberId: z.string().uuid(),
+    revision,
+    base: revision.optional(),
+  }).strict(),
+  ScheduleDefinitionSchema.extend({
+    deviceId: z.string().uuid(),
+    revision,
+  }).strict(),
+]);
 
 export const ScheduleResponseSchema = z
   .object({
@@ -78,6 +87,8 @@ export const ScheduleResponseSchema = z
     nextAt: z.iso.datetime().nullable(),
     holidaysThrough: date,
     updatedAt: z.iso.datetime(),
+    /** Only when read by a linked manager, to merge concurrent changes. */
+    definition: ScheduleDefinitionSchema.optional(),
   })
   .strict();
 

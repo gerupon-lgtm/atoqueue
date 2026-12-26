@@ -304,6 +304,25 @@ Content-Type: application/json
 
 Pushの`reminderId`には規則IDが入る。同じ種類で予定時刻が同じ通知は`groupId`が同じになる。
 
+### 7.8 複数端末の連携（許可したアプリだけ）
+
+規則は、連携した端末の集まりに属する。端末には「管理」と「受信だけ」の役割がある。通知を許可していない端末も管理できる。
+
+| 操作 | 要求 | 結果 |
+| --- | --- | --- |
+| 最初の端末 | `POST /members` `{"device":{"deviceId","deviceSecret"}}`（`device`は省略可） | `memberId`、`memberSecret`、`role`。7.7で登録済みの端末なら、その規則を引き継ぐ |
+| コードの発行（管理） | `POST /members/{memberId}/codes` | 8桁の`code`と`expiresAt`（10分）。前のコードは無効になる |
+| 追加される端末 | `POST /members/accept` `{"code","device"}` | 役割は必ず`receiver`。最初の1台だけが成功し、ほかは`404 LINK_CODE_INVALID` |
+| 受信の切り替え | `PUT /members/{memberId}/receiving` `{"device":{…}}`または`{"device":null}` | 規則とほかの端末は変わらない |
+| 管理の申請 | `POST /members/{memberId}/management-request` | 申請した端末だけに4桁の`checkNumber`を返す |
+| 承認・解除（管理） | `PUT /members/{対象}/role` `{"by","role","checkNumber"}` | 番号が違えば申請ごと取り消し、`409 CHECK_NUMBER_MISMATCH` |
+| 一覧 | `GET /members/{memberId}` | 管理なら全端末、受信だけなら自分だけ |
+| 外す | `DELETE /members/{対象}?by={memberId}` | 自分、または管理からほかの端末。最後の1台なら規則も消える |
+
+`by`または`{memberId}`の`memberSecret`を`Authorization: Bearer`で送る。管理が必要な操作は`403 MANAGER_REQUIRED`、最後の管理端末を外す操作は`409 LAST_MANAGER`、外された端末は`401 MEMBER_UNAUTHORIZED`。
+
+7.7の`deviceId`の代わりに`memberId`を使い、変更には見ていた版を`base`として添える。別の端末が先に変えていれば`409 STALE_REVISION`になるので、`GET …?memberId=`で得た`definition`に自分の変更を重ね、より大きい版で送り直す。
+
 ## 8. Push payload仕様
 
 ```ts

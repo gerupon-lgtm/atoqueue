@@ -15,6 +15,12 @@ export const ErrorCodeSchema = z.enum([
   "PUSH_UNAVAILABLE",
   "SCHEDULE_NOT_FOUND",
   "STALE_REVISION",
+  "MEMBER_UNAUTHORIZED",
+  "MEMBER_NOT_FOUND",
+  "MANAGER_REQUIRED",
+  "LINK_CODE_INVALID",
+  "CHECK_NUMBER_MISMATCH",
+  "LAST_MANAGER",
 ]);
 
 export const ErrorDetailSchema = z

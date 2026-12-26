@@ -16,7 +16,9 @@ import { installRequestContext } from "./plugins/request-context.js";
 import { installSecurity } from "./plugins/security.js";
 import { ApplicationRegistry } from "./applications/registry.js";
 import { registerScheduleRoutes } from "./schedules/schedule-routes.js";
-import { InMemoryScheduleRepository, PgScheduleRepository, type ScheduleRepository } from "./schedules/schedule-repository.js";
+import { PgMemberRepository } from "./schedules/member-repository.js";
+import { registerMemberRoutes } from "./schedules/member-routes.js";
+import { PgScheduleRepository } from "./schedules/schedule-repository.js";
 import { registerV2Routes } from "./v2/routes.js";
 
 export interface BuildAppOptions {
@@ -26,7 +28,8 @@ export interface BuildAppOptions {
   publicPushKey?: string;
   repository?: DeviceRepository;
   reminderRepository?: ReminderRepository;
-  scheduleRepository?: ScheduleRepository;
+  /** Schedules and linked devices need PostgreSQL; absent, both stay closed. */
+  scheduling?: { schedules: PgScheduleRepository; members: PgMemberRepository };
   logger?: { write(line: string): void };
   allowedOrigin?: string;
   health?: HealthPort;
@@ -42,7 +45,7 @@ export interface ProductionApp {
   pool: Pool;
 }
 
-export function buildApp({ version, publicPushKey = "test-public-key", repository = new InMemoryDeviceRepository(), reminderRepository = new InMemoryReminderRepository(), scheduleRepository = new InMemoryScheduleRepository(repository), logger, allowedOrigin = PWA_ORIGIN, health = { check: async () => undefined }, now = () => new Date().toISOString(), applications = new ApplicationRegistry(), v2Enabled = false }: BuildAppOptions) {
+export function buildApp({ version, publicPushKey = "test-public-key", repository = new InMemoryDeviceRepository(), reminderRepository = new InMemoryReminderRepository(), scheduling, logger, allowedOrigin = PWA_ORIGIN, health = { check: async () => undefined }, now = () => new Date().toISOString(), applications = new ApplicationRegistry(), v2Enabled = false }: BuildAppOptions) {
   const app = Fastify({ bodyLimit: 16 * 1024, logger: false, trustProxy: ["127.0.0.1", "::1"] });
   installRequestContext(app);
   const deviceRateLimiter = installSecurity(app, allowedOrigin, applications, v2Enabled);
@@ -85,7 +88,10 @@ export function buildApp({ version, publicPushKey = "test-public-key", repositor
   registerReminderRoutes(app, new ReminderService(repository, reminderRepository, now, deviceRateLimiter));
   if (v2Enabled) {
     registerV2Routes(app, applications, repository, reminderRepository, now, deviceRateLimiter);
-    registerScheduleRoutes(app, applications, repository, scheduleRepository, now, deviceRateLimiter);
+    if (scheduling) {
+      registerMemberRoutes(app, applications, repository, scheduling.members, now, deviceRateLimiter);
+      registerScheduleRoutes(app, applications, repository, scheduling.members, scheduling.schedules, now, deviceRateLimiter);
+    }
   }
 
   return app;
@@ -112,7 +118,7 @@ export async function buildProductionApp(input: { version: string; environment?:
       publicPushKey: config.vapidPublicKey,
       repository: new PgDeviceRepository(pool),
       reminderRepository: new PgReminderRepository(pool),
-      scheduleRepository: new PgScheduleRepository(pool),
+      scheduling: { schedules: new PgScheduleRepository(pool), members: new PgMemberRepository(pool) },
       allowedOrigin: config.allowedOrigin,
       applications: config.applications,
       v2Enabled: config.v2Enabled,

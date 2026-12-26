@@ -7,9 +7,9 @@ import {
   type DeliveryObservation,
 } from "../scheduler/reminder-dispatcher.js";
 import type {
-  ClaimedSchedule,
-  ConfirmedSchedule,
-  ScheduleRepository,
+  ClaimedDelivery,
+  ConfirmedDelivery,
+  PgScheduleRepository,
 } from "./schedule-repository.js";
 
 const BATCH = 100;
@@ -17,7 +17,7 @@ const BATCH = 100;
 /** Runs beside the reminder dispatcher; neither can hold the other up. */
 export class ScheduleDispatcher {
   constructor(
-    private readonly schedules: ScheduleRepository,
+    private readonly schedules: PgScheduleRepository,
     private readonly push: PushClient,
     private readonly applications: ApplicationRegistry,
     private readonly clock = () => new Date(),
@@ -39,16 +39,12 @@ export class ScheduleDispatcher {
     const dueBefore = new Date(
       time.getTime() + this.deliveryLeadSeconds * 1_000,
     ).toISOString();
-    let claims: ClaimedSchedule[];
+    while ((await this.schedules.fanOut(dueBefore, appIds, BATCH)) === BATCH);
+    let claims: ClaimedDelivery[];
     do {
-      claims = await this.schedules.claimDue({
-        now,
-        dueBefore,
-        appIds,
-        limit: BATCH,
-      });
+      claims = await this.schedules.claimDeliveries(now, appIds, BATCH);
       const results = await Promise.allSettled(
-        claims.map((claim) => this.deliver(claim, now, dueBefore)),
+        claims.map((claim) => this.deliver(claim, now)),
       );
       // One unsaved result must not stop the others; its claim is recovered.
       const failed = results.find((result) => result.status === "rejected");
@@ -56,16 +52,12 @@ export class ScheduleDispatcher {
     } while (claims.length === BATCH);
   }
 
-  private async deliver(
-    claim: ClaimedSchedule,
-    now: string,
-    dueBefore: string,
-  ): Promise<void> {
-    const item = await this.schedules.confirmClaim(claim, dueBefore);
+  private async deliver(claim: ClaimedDelivery, now: string): Promise<void> {
+    const item = await this.schedules.confirmClaim(claim);
     if (!item) return;
     const code = await this.send(item);
     if (code === null) {
-      await this.schedules.markSent(item, now);
+      await this.schedules.finish(item);
       return this.record(item, "sent", null, item.attemptCount);
     }
     if (
@@ -83,7 +75,7 @@ export class ScheduleDispatcher {
   }
 
   /** The error code, or null when the push service accepted the notice. */
-  private async send(item: ConfirmedSchedule): Promise<string | null> {
+  private async send(item: ConfirmedDelivery): Promise<string | null> {
     const { appId, notificationKey, routeKey, fireAt, subscription } = item;
     try {
       const application = this.applications.get(appId);
@@ -99,7 +91,7 @@ export class ScheduleDispatcher {
           version: 2,
           appId,
           type: "reminder_due",
-          reminderId: item.id,
+          reminderId: item.scheduleId,
           notificationKey,
           routeKey,
           groupId: notificationGroupId(`${appId}\0${notificationKey}`, fireAt),
@@ -114,7 +106,7 @@ export class ScheduleDispatcher {
   }
 
   private record(
-    { appId }: ConfirmedSchedule,
+    { appId }: ConfirmedDelivery,
     outcome: DeliveryObservation["outcome"],
     errorCode: string | null,
     attemptCount: number,

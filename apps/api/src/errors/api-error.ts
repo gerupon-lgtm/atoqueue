@@ -12,7 +12,13 @@ export type ErrorCode =
   | "INTERNAL_ERROR"
   | "PUSH_UNAVAILABLE"
   | "SCHEDULE_NOT_FOUND"
-  | "STALE_REVISION";
+  | "STALE_REVISION"
+  | "MEMBER_UNAUTHORIZED"
+  | "MEMBER_NOT_FOUND"
+  | "MANAGER_REQUIRED"
+  | "LINK_CODE_INVALID"
+  | "CHECK_NUMBER_MISMATCH"
+  | "LAST_MANAGER";
 
 export class ApiError extends Error {
   constructor(

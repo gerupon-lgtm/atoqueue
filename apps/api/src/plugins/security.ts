@@ -10,7 +10,12 @@ export interface DeviceRateLimiter {
   consumeDevice(deviceId: string): void;
 }
 
-export function installSecurity(app: FastifyInstance, allowedOrigin: string, applications?: ApplicationRegistry, v2Enabled = false): DeviceRateLimiter {
+export interface LinkRateLimiter extends DeviceRateLimiter {
+  /** Codes are short, so tries are limited per address and per application. */
+  consumeLink(appId: string, action: "create" | "accept", ip: string): void;
+}
+
+export function installSecurity(app: FastifyInstance, allowedOrigin: string, applications?: ApplicationRegistry, v2Enabled = false): LinkRateLimiter {
   app.addHook("onRequest", async (request) => {
     const match = /^\/v2\/apps\/([^/?]+)/.exec(request.url);
     if (!match) return;
@@ -47,5 +52,11 @@ export function installSecurity(app: FastifyInstance, allowedOrigin: string, app
       if (typeof endpoint === "string") consume(`${namespace}:registration-endpoint:${endpoint}`, 3, 60 * 60 * 1000);
     }
   });
-  return { consumeDevice: (deviceId) => consume(`device:${deviceId}`, 60, 60 * 1000) };
+  return {
+    consumeDevice: (deviceId) => consume(`device:${deviceId}`, 60, 60 * 1000),
+    consumeLink: (appId, action, ip) => {
+      consume(`${appId}:link-${action}:${ip}`, 10, 10 * 60 * 1000);
+      consume(`${appId}:link-${action}`, 100, 10 * 60 * 1000);
+    },
+  };
 }
