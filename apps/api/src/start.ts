@@ -12,7 +12,7 @@ import { ScheduleDispatcher } from "./schedules/schedule-dispatcher.js";
 import { PgScheduleRepository } from "./schedules/schedule-repository.js";
 import { buildProductionApp } from "./server.js";
 
-export const API_VERSION = "mvp-1.39.0";
+export const API_VERSION = "mvp-1.40.0";
 
 export interface RunningApi {
   close(): Promise<void>;
