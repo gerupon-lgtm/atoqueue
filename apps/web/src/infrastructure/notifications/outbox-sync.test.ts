@@ -7,6 +7,98 @@ const now = "2026-08-04T08:00:00.000Z";
 const credentials = { deviceId: "11111111-1111-4111-8111-111111111111", deviceSecret: "secret" };
 
 describe("flushOutbox", () => {
+  it("does not replay a deferred older registration after a newer schedule succeeds", async () => {
+    const snapshot = snapshotWithOutbox();
+    const previous = snapshot.notificationOutbox[0]!;
+    previous.nextAttemptAt = "2026-08-04T08:02:00.000Z";
+    snapshot.notificationOutbox.push({ ...previous, id: "replacement", nextAttemptAt: now, scheduledAt: "2026-08-04T10:00:00.000Z" });
+    const repository = memory(snapshot);
+    const sent: string[] = [];
+    for (const timestamp of [now, previous.nextAttemptAt]) {
+      await flushOutbox({ repository, now: () => timestamp, api: { upsert: async item => { sent.push(item.id); }, cancel: async () => {} } });
+    }
+    expect(sent).toEqual(["replacement"]);
+  });
+
+  it("keeps a weekly repeat when renewing a conflicting overdue reservation", async () => {
+    const snapshot = snapshotWithOutbox();
+    snapshot.reminderMap[0]!.kind = "overdue_repeat";
+    snapshot.notificationOutbox[0]!.repeatCadence = "weekly";
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: {
+      upsert: async () => { throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT"); },
+      cancel: async () => {},
+    } });
+    expect((await repository.load()).notificationOutbox[0]?.repeatCadence).toBe("weekly");
+  });
+  it("discards an older operation instead of bypassing a newer same-reminder retry time", async () => {
+    const snapshot = snapshotWithOutbox();
+    const replacement = { ...snapshot.notificationOutbox[0]!, id: "newer-operation", attemptCount: 1, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    snapshot.notificationOutbox.push(replacement);
+    const repository = memory(snapshot);
+    let sent = 0;
+    await flushOutbox({ repository, now: () => now, api: { upsert: async () => { sent++; }, cancel: async () => {} } });
+    expect(sent).toBe(0);
+    expect((await repository.load()).notificationOutbox).toEqual([replacement]);
+  });
+
+  it("does not renew an obsolete in-flight conflict over a newer queued operation", async () => {
+    const snapshot = snapshotWithOutbox();
+    const replacement = { ...snapshot.notificationOutbox[0]!, id: "concurrent-operation", attemptCount: 1, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: {
+      upsert: async () => {
+        const current = await repository.load();
+        await repository.save({ ...current, notificationOutbox: [...current.notificationOutbox, replacement] });
+        throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT");
+      }, cancel: async () => {},
+    } });
+    expect((await repository.load()).notificationOutbox).toEqual([replacement]);
+  });
+
+  it("keeps a reused mapping when an older cancellation completes after a new operation was saved", async () => {
+    const snapshot = snapshotWithOutbox("cancel");
+    const replacement = { ...snapshot.notificationOutbox[0]!, id: "concurrent-registration", operation: "upsert" as const, scheduledAt: now, notificationType: "task_review" as const, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: {
+      upsert: async () => {},
+      cancel: async () => {
+        const current = await repository.load();
+        await repository.save({ ...current, notificationOutbox: [...current.notificationOutbox, replacement] });
+      },
+    } });
+    const saved = await repository.load();
+    expect(saved.notificationOutbox).toEqual([replacement]);
+    expect(saved.reminderMap).toEqual(snapshot.reminderMap);
+  });
+
+  it("does not replace another reminder's throttled retry when renewing a conflicted operation", async () => {
+    const snapshot = snapshotWithOutbox();
+    const secondId = "33333333-3333-4333-8333-333333333333";
+    snapshot.tasks.push({ ...snapshot.tasks[0]!, id: "task-2" });
+    snapshot.reminderMap.push({ reminderId: secondId, taskId: "task-2", taskRevision: snapshot.tasks[1]!.revision, createdAt: now });
+    const throttled = { ...snapshot.notificationOutbox[0]!, id: "throttled", reminderId: secondId, attemptCount: 1, nextAttemptAt: "2026-08-04T08:02:00.000Z" };
+    snapshot.notificationOutbox.push(throttled);
+    const repository = memory(snapshot);
+    await flushOutbox({ repository, now: () => now, api: { upsert: async () => { throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT"); }, cancel: async () => {} } });
+    expect((await repository.load()).notificationOutbox).toContainEqual(throttled);
+    const sent: string[] = [];
+    await flushOutbox({ repository, now: () => throttled.nextAttemptAt, api: {
+      upsert: async item => { sent.push(item.id); }, cancel: async () => {},
+    } });
+    expect(sent.filter(id => id === throttled.id)).toHaveLength(1);
+  });
+
+  it("drops a pending registration whose task is already completed even if its revision was retained", async () => {
+    const snapshot = snapshotWithOutbox();
+    snapshot.tasks[0]!.status = "completed";
+    const repository = memory(snapshot);
+    let sent = 0;
+    await flushOutbox({ repository, now: () => now, api: { upsert: async () => { sent++; }, cancel: async () => {} } });
+    expect(sent).toBe(0);
+    expect((await repository.load()).notificationOutbox).toEqual([]);
+  });
+
   it("keeps local edits and retries a server error exponentially", async () => {
     const repository = memory(snapshotWithOutbox());
     const result = await flushOutbox({ repository, now: () => now, api: { upsert: async () => { throw new NotificationApiError(503); }, cancel: async () => undefined } });
@@ -80,7 +172,31 @@ describe("flushOutbox", () => {
     const queued = (await repository.load()).notificationOutbox;
     expect(queued).toHaveLength(2);
     expect(queued.map((item) => item.reminderId).sort()).toEqual(["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]);
-    expect(queued.every((item) => item.id !== "outbox" && item.operation === "upsert" && item.attemptCount === 0)).toBe(true);
+    expect(queued.every((item) => item.id !== "outbox" && item.operation === "upsert" && item.attemptCount === 1 && item.nextAttemptAt === "2026-08-04T08:01:00.000Z")).toBe(true);
+  });
+
+  it("renews a conflicted task operation without replacing a concurrent global series", async () => {
+    const initial = snapshotWithOutbox();
+    initial.captures = [{ id: "private-inbox-capture", body: "private", classification: "unclassified", createdAt: now, updatedAt: now }];
+    initial.settings.inboxReminderFrequency = "gentle";
+    initial.reminderMap.push({ reminderId: "33333333-3333-4333-8333-333333333333", scope: "inbox", kind: "capture_initial", taskRevision: 0, createdAt: now });
+    initial.notificationOutbox.push({ id: "global-outbox", operation: "upsert", reminderId: "33333333-3333-4333-8333-333333333333", scheduledAt: "2026-08-04T09:00:00.000Z", notificationType: "inbox_review", taskRevision: 0, attemptCount: 0, nextAttemptAt: now, createdAt: now });
+    const repository = memory(initial);
+
+    await flushOutbox({ repository, now: () => now, api: {
+      upsert: async (item) => {
+        if (item.reminderId === "22222222-2222-4222-8222-222222222222") throw new NotificationApiError(409, undefined, "IDEMPOTENCY_CONFLICT");
+      },
+      cancel: async () => undefined,
+    } });
+
+    const queued = await repository.load();
+    expect(queued.notificationOutbox).toEqual(expect.arrayContaining([
+      expect.objectContaining({ reminderId: "22222222-2222-4222-8222-222222222222", operation: "upsert", id: expect.not.stringMatching(/^outbox$/) }),
+    ]));
+    expect(queued.reminderMap).toEqual(expect.arrayContaining([
+      expect.objectContaining({ reminderId: "33333333-3333-4333-8333-333333333333", scope: "inbox" }),
+    ]));
   });
 
   it("keeps each anonymous schedule kind when an idempotency conflict rebuilds a scheduled task", async () => {
@@ -145,7 +261,6 @@ describe("flushOutbox", () => {
     const snapshot = snapshotWithOutbox();
     snapshot.reminderMap[0] = { ...snapshot.reminderMap[0]!, kind: "initial" };
     const repository = memory(snapshot);
-
     await flushOutbox({
       repository,
       now: () => now,
@@ -185,6 +300,138 @@ describe("flushOutbox", () => {
 
     await flushOutbox({ repository, now: () => now, api: { upsert: async () => { throw new Error("must not call"); }, cancel: async () => undefined } });
     expect((await repository.load()).notificationOutbox).toEqual([]);
+  });
+
+  it("drops an inbox-wide reservation when no unresolved inbox entry remains", async () => {
+    const snapshot = snapshotWithOutbox();
+    snapshot.tasks = [];
+    snapshot.captures = [];
+    snapshot.reminderMap = [{
+      reminderId: "22222222-2222-4222-8222-222222222222",
+      scope: "inbox",
+      kind: "capture_initial",
+      taskRevision: 0,
+      createdAt: now,
+    }];
+    snapshot.notificationOutbox[0] = {
+      ...snapshot.notificationOutbox[0]!,
+      taskRevision: 0,
+      notificationType: "inbox_review",
+    };
+
+    const repository = memory(snapshot);
+    await flushOutbox({
+      repository,
+      now: () => now,
+      api: {
+        upsert: async () => {
+          throw new Error("a stale global reservation must not be sent");
+        },
+        cancel: async () => undefined,
+      },
+    });
+
+    expect((await repository.load()).notificationOutbox).toEqual([]);
+  });
+
+  // Break caught: an offline capture whose first slot elapsed was discarded on reconnect.
+  it("requeues an expired unregistered inbox one-shot for immediate delivery", async () => {
+    const snapshot = snapshotWithOutbox();
+    snapshot.tasks = [];
+    snapshot.captures = [{
+      id: "local-capture-id",
+      body: "private inbox text",
+      classification: "unclassified",
+      createdAt: "2026-08-04T07:00:00.000Z",
+      updatedAt: now,
+    }];
+    snapshot.settings.inboxReminderFrequency = "gentle";
+    snapshot.reminderMap = [{
+      reminderId: "22222222-2222-4222-8222-222222222222",
+      scope: "inbox",
+      kind: "capture_initial",
+      taskRevision: 0,
+      createdAt: now,
+    }];
+    snapshot.notificationOutbox[0] = {
+      ...snapshot.notificationOutbox[0]!,
+      taskRevision: 0,
+      notificationType: "inbox_review",
+      scheduledAt: "2026-08-03T08:00:00.000Z",
+    };
+    const repository = memory(snapshot);
+    let upsertCount = 0;
+
+    await flushOutbox({
+      repository,
+      now: () => now,
+      api: {
+        upsert: async () => {
+          upsertCount += 1;
+          if (upsertCount === 1) {
+            throw new NotificationApiError(400, undefined, "INVALID_SCHEDULE");
+          }
+        },
+        cancel: async () => undefined,
+      },
+    });
+
+    const saved = await repository.load();
+    expect(upsertCount).toBe(2);
+    expect(saved.notificationOutbox).toEqual([]);
+    expect(saved.reminderMap).toEqual(
+      expect.arrayContaining([expect.objectContaining({ scope: "inbox" })]),
+    );
+    expect(JSON.stringify(saved.notificationOutbox)).not.toContain("local-capture-id");
+  });
+
+  it("stops after one immediate retry and retains the outbox when the recovered slot is rejected again", async () => {
+    const snapshot = snapshotWithOutbox();
+    snapshot.tasks = [];
+    snapshot.captures = [{
+      id: "offline-capture",
+      body: "private",
+      classification: "unclassified",
+      createdAt: "2026-08-04T07:00:00.000Z",
+      updatedAt: now,
+    }];
+    snapshot.reminderMap = [{
+      reminderId: "22222222-2222-4222-8222-222222222222",
+      scope: "inbox",
+      kind: "capture_initial",
+      taskRevision: 0,
+      createdAt: now,
+    }];
+    snapshot.notificationOutbox[0] = {
+      ...snapshot.notificationOutbox[0]!,
+      taskRevision: 0,
+      notificationType: "inbox_review",
+      scheduledAt: "2026-08-03T08:00:00.000Z",
+    };
+    const repository = memory(snapshot);
+    let upsertCount = 0;
+
+    await flushOutbox({
+      repository,
+      now: () => now,
+      api: {
+        upsert: async () => {
+          upsertCount += 1;
+          throw new NotificationApiError(400, undefined, "INVALID_SCHEDULE");
+        },
+        cancel: async () => undefined,
+      },
+    });
+
+    const saved = await repository.load();
+    expect(upsertCount).toBe(2);
+    expect(saved.notificationOutbox).toEqual([
+      expect.objectContaining({
+        operation: "upsert",
+        scheduledAt: now,
+        notificationType: "inbox_review",
+      }),
+    ]);
   });
 });
 
